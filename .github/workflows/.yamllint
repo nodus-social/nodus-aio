@@ -1,0 +1,14 @@
+# Lint policy for the workflow files: 120 columns so pinned 40-character Action SHAs keep
+# their version comments, `on:` is a string key under GitHub Actions' YAML 1.2, and files
+# start without `---`.
+extends: default
+
+rules:
+  line-length:
+    max: 120
+    allow-non-breakable-words: true
+  truthy:
+    check-keys: false
+  document-start: disable
+  comments:
+    min-spaces-from-content: 1

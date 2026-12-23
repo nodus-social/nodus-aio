@@ -1,0 +1,164 @@
+# Nodus AIO master container
+
+A Nextcloud-AIO-style installer for [Nodus](https://github.com/nodus-social/nodus).
+This repository publishes the **master container** (`ghcr.io/nodus-social/nodus-aio`):
+it owns the Docker socket, serves a setup wizard/API, and starts one sibling container
+per Nodus role on the same Docker host.
+
+It replaces the former single-container all-in-one image that lived in the root
+superproject. The Nodus backend, web client and recommender are still built and published
+from their own repositories; this repo only orchestrates their published images.
+
+## Quick start
+
+The master needs the Docker socket and three named volumes: state, the shared Unix-socket
+directory, and the generated Caddy configuration. Create the volumes once (Docker would
+also auto-create them, but explicit creation makes the ownership model clear):
+
+```sh
+docker volume create nodus-aio-state nodus-aio-sockets nodus-aio-caddy
+
+docker run -d --name nodus-aio-master --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v nodus-aio-state:/var/lib/nodus-aio \
+  -v nodus-aio-sockets:/var/run/app \
+  -v nodus-aio-caddy:/etc/caddy \
+  ghcr.io/nodus-social/nodus-aio:latest
+
+docker logs nodus-aio-master | grep passphrase
+```
+
+Open `http://127.0.0.1:8080`, unlock with the generated passphrase, fill in the domain,
+public base URL and first administrator, then **Save & start stack**. The wizard writes the
+configuration and Caddyfile, pulls the images if needed, creates the containers and waits
+for Postgres to become healthy before starting the rest.
+
+Keep the master interface private: it can control the Docker daemon. Bind it to loopback
+(as above) or put it behind your own authenticated proxy; do not expose port 8080 publicly.
+The passphrase is stored in the `nodus-aio-state` volume at
+`/var/lib/nodus-aio/passphrase` and printed once on first boot.
+
+## Containers the master runs
+
+One container per role, all labelled `nodus.aio.managed=true` and `nodus.aio.role=<role>`:
+
+| Role | Image | Notes |
+| --- | --- | --- |
+| `postgres` | `postgres:15-bookworm` | private bridge network, named data volume, healthchecked |
+| `api` | `ghcr.io/nodus-social/nodus-backend:<tag>` | runs `nodus-api`; receives bootstrap admin env |
+| `media` | same backend image | runs `nodus-media` |
+| `feed` | same backend image | runs `nodus-feed` |
+| `scan` | same backend image | runs `nodus-scan` |
+| `prune` | same backend image | runs `nodus-prune` |
+| `calc` | same backend image | runs `nodus-calc` |
+| `web` | `ghcr.io/nodus-social/nodus-web:<tag>` | runs `nodus-web-server` (SSR shell + bundle) |
+| `caddy` | same web image | runs Caddy as root in the container; only published ingress |
+
+Only Caddy publishes host ports. The services, the shell and Caddy share a named volume at
+`/var/run/app`:
+
+- `api.sock`, `media.sock`, `feed.sock`, `shell.sock` are the ingress backends;
+- `api-telemetry.sock`, `media-telemetry.sock`, `feed-telemetry.sock`, `scan.sock`,
+  `prune.sock`, `calc.sock` are the telemetry/trigger sockets the API reads.
+
+All service containers run as uid 10001 (`nodus`), so the master prepares the socket
+directory with that owner and clears stale sockets on every boot.
+
+### Volumes
+
+| Volume | Mounted at | Purpose |
+| --- | --- | --- |
+| `nodus-aio-state` | master `/var/lib/nodus-aio` | config, passphrase, generated DB password and token key |
+| `nodus-aio-sockets` | master + services + caddy `/var/run/app` | shared Unix sockets |
+| `nodus-aio-caddy` | master + caddy `/etc/caddy` | generated Caddyfile, mounted read-only in Caddy |
+| `nodus-aio-data` | services + web `/var/lib/nodus` | media, sessions, app state |
+| `nodus-aio-postgres` | postgres `/var/lib/postgresql/data` | database cluster |
+| `nodus-aio-caddy-data` | caddy `/var/lib/nodus/caddy` | certificates and Caddy state |
+
+The first three are created by the `docker run` command above and must be mounted into the
+master; the rest are created/managed by the master through the Docker API.
+
+## Configuration
+
+The wizard edits:
+
+- **Domain** and **public base URL** (used in links, ActivityPub ids, cookie security);
+- **Title**, description and contact email;
+- **TLS mode**:
+  - `http` — Caddy serves plain HTTP on container port 8080, published on the host
+    `http_port` (default 80);
+  - `proxy` — same, intended for an external TLS-terminating reverse proxy;
+  - `auto` — Caddy obtains certificates for the domain automatically; the host maps
+    `http_port` -> 80 and `https_port` -> 443 (defaults 80/443, needs public reachability
+    for ACME);
+- **Image tag** — tag pulled from `ghcr.io/nodus-social/nodus-backend` and
+  `ghcr.io/nodus-social/nodus-web` (default `latest`, or a release like `v0.1.0`);
+- **First administrator** — email, username and password, passed only to `nodus-api` on
+  first deployment (several roles racing to create the same account trips a unique index).
+  Leaving the password blank on a later save keeps the stored one.
+
+`POST /api/config` saves the settings; `POST /api/stack/start` recreates containers from the
+saved config. `POST /api/stack/stop` stops them in reverse order. `POST /api/stack/update`
+pulls the configured images and restarts the stack if it was running.
+
+### API
+
+The wizard uses the same JSON API:
+
+| Endpoint | Auth | Purpose |
+| --- | --- | --- |
+| `GET /api/health` | none | liveness/version |
+| `POST /api/unlock` | passphrase | sets the session cookie |
+| `POST /api/lock` | cookie | clears the session |
+| `GET /api/status` | cookie | stack/container state and redacted config |
+| `POST /api/config` | cookie | validate and save config |
+| `POST /api/stack/start` | cookie | recreate and start the stack |
+| `POST /api/stack/stop` | cookie | stop every managed container |
+| `POST /api/stack/update` | cookie | pull images, restart if running |
+| `GET /api/logs/{role}?tail=200` | cookie | container logs (stdout+stderr) |
+
+The passphrase exchange sets an `HttpOnly; SameSite=Strict` cookie; sessions live in
+master memory and require unlocking again after a master restart.
+
+## Published image and package
+
+`.github/workflows/docker.yml` builds the master for `linux/amd64` on every PR/push and
+publishes `ghcr.io/nodus-social/nodus-aio` only on `main` and `v*` tags (dispatches on other
+refs build without credentials). Tags: `main`, `latest` (main only), `sha-<short>`, the
+literal `v*` tag, and semver `x.y.z`/`x.y` when the tag parses as semver.
+
+The package may need **public** visibility for hosts to pull it without `docker login
+ghcr.io`; if it was previously created by the root superproject workflow, an organisation
+owner must relink/allow this repository to publish to the same package name.
+
+## Requirements and limitations
+
+- **Docker Engine / compatible API over a Unix socket** (`/var/run/docker.sock` by
+  default, override with `DOCKER_SOCKET`). The master mounts the socket and runs as root
+  inside its container; sibling containers never receive the socket.
+- **Linux host** is the tested target. Named-volume Unix sockets usually work under Docker
+  Desktop's Linux VM, but host bind mounts across macOS/Windows filesystems do not support
+  Unix-domain sockets reliably.
+- One stack per Docker host: container, network and volume names are fixed
+  (`nodus-aio-*`). Rootless Podman/Docker needs `DOCKER_SOCKET` pointed at the user socket
+  and matching socket permissions.
+- The generated Caddyfile assumes the published `nodus-web` image layout (`/srv/nodus`
+  bundle, Caddy binary) and `nodus-backend` role binaries.
+- Back up `nodus-aio-state`, `nodus-aio-data` and `nodus-aio-postgres` (or `pg_dump`) before
+  host maintenance; the API does not implement backup/restore yet.
+- The master HTTP interface is plain HTTP on port 8080; keep it loopback/private or front
+  it with TLS.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+The control plane is a small Rust service (`axum` + `reqwest` over the Docker Unix socket):
+`src/config.rs` (state, secrets, Caddyfile rendering), `src/docker.rs` (Docker Engine API
+client), `src/stack.rs` (one-container-per-role specs and lifecycle), `src/api.rs` (wizard
+auth/API), `assets/index.html` (embedded UI), `assets/Caddyfile.template` (ingress template).

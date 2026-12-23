@@ -1,0 +1,611 @@
+//! Orchestration of the sibling Nodus containers.
+//!
+//! The master creates one container per role on the private `nodus-aio-net` bridge:
+//! Postgres, the six backend binaries, the web shell and Caddy. Only Caddy publishes host
+//! ports; the services and the shell meet Caddy on Unix sockets in the shared
+//! `nodus-aio-sockets` volume at `/var/run/app` (and reach each other's telemetry sockets
+//! through the same directory).
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::config::{
+    caddy_internal_ports, render_caddyfile, urlencode, Config, StateFiles, CADDY_CONFIG_DIR,
+    SOCKET_DIR,
+};
+use crate::docker::{ContainerInfo, Docker, DockerError};
+
+pub const NETWORK: &str = "nodus-aio-net";
+pub const VOL_DATA: &str = "nodus-aio-data";
+pub const VOL_POSTGRES: &str = "nodus-aio-postgres";
+pub const VOL_SOCKETS: &str = "nodus-aio-sockets";
+pub const VOL_CADDY_CONFIG: &str = "nodus-aio-caddy";
+pub const VOL_CADDY_DATA: &str = "nodus-aio-caddy-data";
+
+pub const ROLES: [&str; 9] = [
+    "postgres", "api", "media", "feed", "scan", "prune", "calc", "web", "caddy",
+];
+
+const CADDYFILE_TEMPLATE: &str = include_str!("../assets/Caddyfile.template");
+
+/// Container name for a role. Master and sibling names share the `nodus-aio-` prefix.
+pub fn container_name(role: &str) -> String {
+    format!("nodus-aio-{role}")
+}
+
+pub fn is_known_role(role: &str) -> bool {
+    ROLES.contains(&role)
+}
+
+fn role_order(role: &str) -> usize {
+    ROLES.iter().position(|r| *r == role).unwrap_or(ROLES.len())
+}
+
+fn telemetry() -> String {
+    format!(
+        "media=unix:{SOCKET_DIR}/media-telemetry.sock,feed=unix:{SOCKET_DIR}/feed-telemetry.sock,scan=unix:{SOCKET_DIR}/scan.sock,prune=unix:{SOCKET_DIR}/prune.sock,calc=unix:{SOCKET_DIR}/calc.sock"
+    )
+}
+
+fn database_url(_config: &Config, secrets: &StateFiles) -> String {
+    format!(
+        "postgres://nodus:{}@{}:5432/nodus",
+        urlencode(&secrets.db_password),
+        container_name("postgres")
+    )
+}
+
+fn common_env(config: &Config, secrets: &StateFiles) -> Vec<String> {
+    let env = vec![
+        format!("NODUS_DOMAIN={}", config.domain),
+        format!("NODUS_BASE_URL={}", config.base_url),
+        format!("NODUS_TITLE={}", config.title),
+        format!("NODUS_DESCRIPTION={}", config.description),
+        format!("NODUS_CONTACT_EMAIL={}", config.contact_email),
+        format!(
+            "NODUS_AUTH_SECURE_COOKIES={}",
+            if config.auth_secure_cookies {
+                "true"
+            } else {
+                "false"
+            }
+        ),
+        format!("NODUS_DATABASE_URL={}", database_url(config, secrets)),
+        format!("NODUS_TELEMETRY={}", telemetry()),
+        "NODUS_MEDIA_DIR=/var/lib/nodus/media".to_owned(),
+        "NODUS_MEDIA_VARIANTS_DIR=/var/lib/nodus/media/variants".to_owned(),
+        "RUST_LOG=info".to_owned(),
+    ];
+    env
+}
+
+/// Bootstrap credentials go only to the API role: several roles provisioning the same
+/// account at once would race the unique local-username index.
+fn push_bootstrap_env(env: &mut Vec<String>, config: &Config) {
+    if !config.bootstrap_email.is_empty() {
+        env.push(format!("NODUS_BOOTSTRAP_EMAIL={}", config.bootstrap_email));
+    }
+    if !config.bootstrap_username.is_empty() {
+        env.push(format!(
+            "NODUS_BOOTSTRAP_USERNAME={}",
+            config.bootstrap_username
+        ));
+    }
+    if !config.bootstrap_password.is_empty() {
+        env.push(format!(
+            "NODUS_BOOTSTRAP_PASSWORD={}",
+            config.bootstrap_password
+        ));
+    }
+}
+
+type ContainerParts = (
+    String,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Option<String>,
+    Option<Value>,
+    Vec<(String, String)>,
+);
+
+/// Builds the Docker create payload for one role. Pure so tests can inspect it without a daemon.
+pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Value {
+    let labels = json!({
+        "nodus.aio.managed": "true",
+        "nodus.aio.role": role,
+    });
+    let base_env = common_env(config, secrets);
+    let backend = config.backend_image_ref();
+    let web = config.web_image_ref();
+
+    let parts: ContainerParts = match role {
+        "postgres" => (
+            config.postgres_image.clone(),
+            Vec::new(),
+            vec![
+                "POSTGRES_USER=nodus".to_owned(),
+                "POSTGRES_DB=nodus".to_owned(),
+                format!("POSTGRES_PASSWORD={}", secrets.db_password),
+            ],
+            vec![format!("{VOL_POSTGRES}:/var/lib/postgresql/data")],
+            None,
+            Some(json!({
+                "Test": ["CMD-SHELL", "pg_isready -U nodus -d nodus"],
+                "Interval": 5_000_000_000u64,
+                "Timeout": 5_000_000_000u64,
+                "Retries": 24,
+                "StartPeriod": 5_000_000_000u64,
+            })),
+            Vec::new(),
+        ),
+        "api" => (
+            backend,
+            vec!["nodus-api".to_owned()],
+            {
+                let mut e = base_env.clone();
+                e.push("NODUS_NODE_NAME=api".to_owned());
+                e.push(format!("NODUS_BIND=unix:{SOCKET_DIR}/api.sock"));
+                e.push(format!(
+                    "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/api-telemetry.sock"
+                ));
+                push_bootstrap_env(&mut e, config);
+                e
+            },
+            vec![
+                format!("{VOL_DATA}:/var/lib/nodus"),
+                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+        "media" => (
+            backend,
+            vec!["nodus-media".to_owned()],
+            {
+                let mut e = base_env.clone();
+                e.push("NODUS_NODE_NAME=media".to_owned());
+                e.push(format!("NODUS_BIND=unix:{SOCKET_DIR}/media.sock"));
+                e.push(format!(
+                    "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/media-telemetry.sock"
+                ));
+                e
+            },
+            vec![
+                format!("{VOL_DATA}:/var/lib/nodus"),
+                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+        "feed" => (
+            backend,
+            vec!["nodus-feed".to_owned()],
+            {
+                let mut e = base_env.clone();
+                e.push("NODUS_NODE_NAME=feed".to_owned());
+                e.push(format!("NODUS_BIND=unix:{SOCKET_DIR}/feed.sock"));
+                e.push(format!(
+                    "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/feed-telemetry.sock"
+                ));
+                e.push(format!("TOKEN_ENC_KEY={}", secrets.token_enc_key));
+                e
+            },
+            vec![
+                format!("{VOL_DATA}:/var/lib/nodus"),
+                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+        "scan" => (
+            backend,
+            vec!["nodus-scan".to_owned()],
+            {
+                let mut e = base_env.clone();
+                e.push("NODUS_NODE_NAME=scan".to_owned());
+                e.push(format!(
+                    "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/scan.sock"
+                ));
+                e
+            },
+            vec![
+                format!("{VOL_DATA}:/var/lib/nodus"),
+                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+        "prune" => (
+            backend,
+            vec!["nodus-prune".to_owned()],
+            {
+                let mut e = base_env.clone();
+                e.push("NODUS_NODE_NAME=prune".to_owned());
+                e.push(format!(
+                    "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/prune.sock"
+                ));
+                e
+            },
+            vec![
+                format!("{VOL_DATA}:/var/lib/nodus"),
+                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+        "calc" => (
+            backend,
+            vec!["nodus-calc".to_owned()],
+            {
+                let mut e = base_env.clone();
+                e.push("NODUS_NODE_NAME=calc".to_owned());
+                e.push(format!(
+                    "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/calc.sock"
+                ));
+                e.push(format!("TOKEN_ENC_KEY={}", secrets.token_enc_key));
+                e
+            },
+            vec![
+                format!("{VOL_DATA}:/var/lib/nodus"),
+                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+        "web" => (
+            web,
+            vec!["nodus-web-server".to_owned()],
+            {
+                let mut e = base_env.clone();
+                e.push(format!("NODUS_LISTEN=unix:{SOCKET_DIR}/shell.sock"));
+                e.push("NODUS_ASSET_DIR=/srv/nodus".to_owned());
+                e.push("NODUS_SESSIONS=/var/lib/nodus/sessions.json".to_owned());
+                e.push(format!("NODUS_INSTANCE_HOST={}", config.domain));
+                e
+            },
+            vec![
+                format!("{VOL_DATA}:/var/lib/nodus"),
+                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+        "caddy" => {
+            let (http_internal, https_internal) = caddy_internal_ports(config);
+            let mut port_map = vec![(http_internal.to_string(), config.http_port.to_string())];
+            if let Some(https_internal) = https_internal {
+                port_map.push((https_internal.to_string(), config.https_port.to_string()));
+            }
+            (
+                web,
+                vec![
+                    "/usr/bin/caddy".to_owned(),
+                    "run".to_owned(),
+                    "--config".to_owned(),
+                    "/etc/caddy/Caddyfile".to_owned(),
+                    "--adapter".to_owned(),
+                    "caddyfile".to_owned(),
+                ],
+                Vec::new(),
+                vec![
+                    format!("{VOL_CADDY_CONFIG}:/etc/caddy:ro"),
+                    format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+                    format!("{VOL_CADDY_DATA}:/var/lib/nodus/caddy"),
+                ],
+                // The web image runs as uid 10001; Caddy needs to bind 80/443 in auto
+                // TLS mode (and the standard ports on the container network).
+                Some("0:0".to_owned()),
+                None,
+                port_map,
+            )
+        }
+        _ => unreachable!("role validated before container_spec"),
+    };
+    let (image, cmd, env, binds, user, healthcheck, ports) = parts;
+
+    let exposed: serde_json::Map<String, Value> = ports
+        .iter()
+        .map(|(internal, _)| (format!("{internal}/tcp"), json!({})))
+        .collect();
+    let port_bindings: serde_json::Map<String, Value> = ports
+        .iter()
+        .map(|(internal, host)| {
+            (
+                format!("{internal}/tcp"),
+                json!([{ "HostIp": "0.0.0.0", "HostPort": host }]),
+            )
+        })
+        .collect();
+
+    let mut body = json!({
+        "Image": image,
+        "Labels": labels,
+        "Env": env,
+        "HostConfig": {
+            "Binds": binds,
+            "NetworkMode": NETWORK,
+            "RestartPolicy": { "Name": "no" },
+            "PortBindings": port_bindings,
+        },
+    });
+    if !cmd.is_empty() {
+        body["Cmd"] = json!(cmd);
+    }
+    if let Some(user) = user {
+        body["User"] = json!(user);
+    }
+    if let Some(healthcheck) = healthcheck {
+        body["Healthcheck"] = healthcheck;
+    }
+    if !exposed.is_empty() {
+        body["ExposedPorts"] = Value::Object(exposed);
+    }
+    body
+}
+
+fn write_caddyfile(config: &Config) -> Result<(), String> {
+    let rendered = render_caddyfile(CADDYFILE_TEMPLATE, config)?;
+    std::fs::create_dir_all(CADDY_CONFIG_DIR)
+        .map_err(|e| format!("create {CADDY_CONFIG_DIR}: {e}"))?;
+    std::fs::write(Path::new(CADDY_CONFIG_DIR).join("Caddyfile"), rendered)
+        .map_err(|e| format!("write Caddyfile: {e}"))?;
+    Ok(())
+}
+
+/// Removes every managed container; force removal tolerates running ones.
+pub async fn remove_all(docker: &Docker) -> Result<(), DockerError> {
+    for role in ROLES.iter().rev() {
+        docker.remove_container(&container_name(role)).await?;
+    }
+    Ok(())
+}
+
+/// Ensures the network and every named volume the stack uses exist.
+pub async fn ensure_prerequisites(docker: &Docker) -> Result<(), DockerError> {
+    docker.ensure_network(NETWORK).await?;
+    for volume in [
+        VOL_DATA,
+        VOL_POSTGRES,
+        VOL_SOCKETS,
+        VOL_CADDY_CONFIG,
+        VOL_CADDY_DATA,
+    ] {
+        docker.ensure_volume(volume).await?;
+    }
+    Ok(())
+}
+
+/// Pulls (or verifies local presence of) every image the stack needs.
+pub async fn ensure_images(
+    docker: &Docker,
+    config: &Config,
+    force_pull: bool,
+) -> Result<(), DockerError> {
+    for image in [
+        config.postgres_image.as_str(),
+        &config.backend_image_ref(),
+        &config.web_image_ref(),
+    ] {
+        if force_pull {
+            docker.pull_image(image).await?;
+        } else {
+            docker.ensure_image(image).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn wait_for_postgres(docker: &Docker) -> Result<(), String> {
+    let name = container_name("postgres");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        match docker.inspect_container(&name).await {
+            Ok(Some(info)) => {
+                if info.health.as_deref() == Some("healthy") {
+                    return Ok(());
+                }
+                if info.state == "exited" || info.state == "dead" {
+                    return Err("postgres container exited before becoming healthy".into());
+                }
+            }
+            Ok(None) => return Err("postgres container disappeared while starting".into()),
+            Err(error) => return Err(error.to_string()),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("timed out waiting for postgres to become healthy".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Starts the full stack from `config`/`secrets`, recreating any existing managed containers.
+pub async fn start(docker: &Docker, config: &Config, secrets: &StateFiles) -> Result<(), String> {
+    config.validate()?;
+    write_caddyfile(config)?;
+    ensure_prerequisites(docker)
+        .await
+        .map_err(|e| e.to_string())?;
+    ensure_images(docker, config, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    remove_all(docker).await.map_err(|e| e.to_string())?;
+
+    // Postgres first: every other role migrates/connects at boot.
+    let postgres_name = container_name("postgres");
+    let postgres_spec = container_spec("postgres", config, secrets);
+    docker
+        .create_container(&postgres_name, &postgres_spec)
+        .await
+        .map_err(|e| format!("create postgres: {e}"))?;
+    docker
+        .start_container(&postgres_name)
+        .await
+        .map_err(|e| format!("start postgres: {e}"))?;
+    wait_for_postgres(docker).await?;
+
+    for role in [
+        "api", "media", "feed", "scan", "prune", "calc", "web", "caddy",
+    ] {
+        let name = container_name(role);
+        let spec = container_spec(role, config, secrets);
+        docker
+            .create_container(&name, &spec)
+            .await
+            .map_err(|e| format!("create {role}: {e}"))?;
+        docker
+            .start_container(&name)
+            .await
+            .map_err(|e| format!("start {role}: {e}"))?;
+    }
+    Ok(())
+}
+
+pub async fn stop(docker: &Docker) -> Result<(), String> {
+    for role in ROLES.iter().rev() {
+        docker
+            .stop_container(&container_name(role))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Pulls fresh images and restarts the stack if it was running.
+pub async fn update(
+    docker: &Docker,
+    config: &Config,
+    secrets: &StateFiles,
+) -> Result<bool, String> {
+    config.validate()?;
+    ensure_prerequisites(docker)
+        .await
+        .map_err(|e| e.to_string())?;
+    ensure_images(docker, config, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    let running = docker
+        .list_managed()
+        .await
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|c| c.state == "running");
+    if running {
+        start(docker, config, secrets).await?;
+    }
+    Ok(running)
+}
+
+pub async fn status(docker: &Docker) -> Result<Vec<ContainerInfo>, String> {
+    let mut containers = docker.list_managed().await.map_err(|e| e.to_string())?;
+    containers.sort_by_key(|c| role_order(&c.role));
+    Ok(containers)
+}
+
+pub async fn logs(docker: &Docker, role: &str, tail: u32) -> Result<String, String> {
+    if !is_known_role(role) {
+        return Err(format!("unknown service: {role}"));
+    }
+    docker
+        .logs(&container_name(role), tail.clamp(1, 2000))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> StateFiles {
+        StateFiles {
+            dir: std::path::PathBuf::from("/tmp/nodus-aio-test"),
+            config: Config::default(),
+            passphrase: "pass".into(),
+            db_password: "p/w@d".into(),
+            token_enc_key: "key".into(),
+            passphrase_created: false,
+        }
+    }
+
+    #[test]
+    fn api_spec_uses_shared_sockets_and_encoded_database_url() {
+        let config = Config::default();
+        let secrets = state();
+        let spec = container_spec("api", &config, &secrets);
+        let env = spec["Env"].as_array().unwrap();
+        assert!(env
+            .iter()
+            .any(|v| v == "NODUS_BIND=unix:/var/run/app/api.sock"));
+        assert!(env
+            .iter()
+            .any(|v| v
+                == "NODUS_DATABASE_URL=postgres://nodus:p%2Fw%40d@nodus-aio-postgres:5432/nodus"));
+        let binds = spec["HostConfig"]["Binds"].as_array().unwrap();
+        assert!(binds.iter().any(|v| v == "nodus-aio-sockets:/var/run/app"));
+        assert_eq!(spec["HostConfig"]["NetworkMode"], NETWORK);
+    }
+
+    #[test]
+    fn bootstrap_credentials_only_reach_api() {
+        let config = Config {
+            bootstrap_email: "admin@example.test".into(),
+            bootstrap_username: "admin".into(),
+            bootstrap_password: "hunter2".into(),
+            ..Config::default()
+        };
+        let secrets = state();
+        let api = container_spec("api", &config, &secrets);
+        let web = container_spec("web", &config, &secrets);
+        assert!(api["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "NODUS_BOOTSTRAP_USERNAME=admin"));
+        assert!(!web["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("NODUS_BOOTSTRAP_")));
+    }
+
+    #[test]
+    fn caddy_publishes_the_configured_host_port() {
+        let config = Config {
+            http_port: 8081,
+            ..Config::default()
+        };
+        let secrets = state();
+        let caddy = container_spec("caddy", &config, &secrets);
+        assert_eq!(
+            caddy["HostConfig"]["PortBindings"]["8080/tcp"][0]["HostPort"],
+            "8081"
+        );
+        assert_eq!(caddy["User"], "0:0");
+    }
+
+    #[test]
+    fn auto_tls_publishes_80_and_443() {
+        let config = Config {
+            domain: "nodus.example".into(),
+            tls_mode: crate::config::TlsMode::Auto,
+            http_port: 80,
+            https_port: 443,
+            ..Config::default()
+        };
+        let secrets = state();
+        let caddy = container_spec("caddy", &config, &secrets);
+        assert_eq!(
+            caddy["HostConfig"]["PortBindings"]["443/tcp"][0]["HostPort"],
+            "443"
+        );
+    }
+}

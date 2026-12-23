@@ -1,0 +1,11 @@
+# The master image builds only the control plane and its embedded assets.
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!assets/
+!entrypoint.sh
+
+**/target/
+.git/
+**/*.md

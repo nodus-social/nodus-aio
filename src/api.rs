@@ -1,0 +1,275 @@
+//! HTTP interface of the master container: the browser wizard plus its JSON API.
+//!
+//! Authentication mirrors the Nextcloud AIO interface: the first boot generates a
+//! passphrase, prints it once to the container log and stores it in the state volume.
+//! Unlocking exchanges it for an HttpOnly session cookie kept in memory.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::{Mutex, RwLock};
+use uuid::Uuid;
+
+use crate::config::{ConfigUpdate, StateFiles};
+use crate::docker::Docker;
+use crate::stack;
+
+const COOKIE_NAME: &str = "nodus_aio_session";
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+
+#[derive(Clone)]
+pub struct AppState {
+    pub files: Arc<RwLock<StateFiles>>,
+    pub sessions: Arc<Mutex<HashSet<String>>>,
+    pub operation: Arc<Mutex<()>>,
+    pub docker: Docker,
+}
+
+impl AppState {
+    pub fn new(files: StateFiles, docker: Docker) -> Self {
+        Self {
+            files: Arc::new(RwLock::new(files)),
+            sessions: Arc::new(Mutex::new(HashSet::new())),
+            operation: Arc::new(Mutex::new(())),
+            docker,
+        }
+    }
+}
+
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/status", get(status))
+        .route("/config", post(save_config))
+        .route("/stack/start", post(start_stack))
+        .route("/stack/stop", post(stop_stack))
+        .route("/stack/update", post(update_stack))
+        .route("/logs/{role}", get(logs))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session,
+        ));
+
+    Router::new()
+        .route("/", get(index))
+        .route("/api/health", get(health))
+        .route("/api/unlock", post(unlock))
+        .route("/api/lock", post(lock))
+        .nest("/api", protected)
+        .fallback(not_found)
+        .with_state(state)
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn not_found() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: "not found".into(),
+    }
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie.split(';').find_map(|part| {
+        let part = part.trim();
+        let value = part.strip_prefix(&format!("{COOKIE_NAME}="))?;
+        Some(value.to_owned())
+    })
+}
+
+fn same_secret(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    let max = a.len().max(b.len());
+    for i in 0..max {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
+
+async fn require_session(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let allowed = match cookie_token(request.headers()) {
+        Some(token) => state.sessions.lock().await.contains(&token),
+        None => false,
+    };
+    if allowed {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "locked", "locked": true })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct UnlockRequest {
+    passphrase: String,
+}
+
+async fn unlock(
+    State(state): State<AppState>,
+    Json(body): Json<UnlockRequest>,
+) -> Result<Response, ApiError> {
+    let expected = state.files.read().await.passphrase.clone();
+    if !same_secret(body.passphrase.trim(), &expected) {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "wrong passphrase".into(),
+        });
+    }
+    let token = Uuid::new_v4().simple().to_string();
+    state.sessions.lock().await.insert(token.clone());
+    let cookie = format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/");
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
+}
+
+async fn lock(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = cookie_token(&headers) {
+        state.sessions.lock().await.remove(&token);
+    }
+    let cookie = format!("{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    ([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response()
+}
+
+async fn status_view(state: &AppState) -> serde_json::Value {
+    let files = state.files.read().await.clone();
+    let (containers, docker_error) = match stack::status(&state.docker).await {
+        Ok(containers) => (containers, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let any_running = containers.iter().any(|c| c.state == "running");
+    let any_present = !containers.is_empty();
+    let stack_state = if any_running {
+        "running"
+    } else if any_present {
+        "stopped"
+    } else {
+        "absent"
+    };
+    json!({
+        "locked": false,
+        "version": env!("CARGO_PKG_VERSION"),
+        "passphrase_file": format!("{}/passphrase", files.dir.display()),
+        "config": files.config.redacted(),
+        "containers": containers,
+        "stack": stack_state,
+        "docker_error": docker_error,
+    })
+}
+
+async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(status_view(&state).await)
+}
+
+async fn save_config(
+    State(state): State<AppState>,
+    Json(update): Json<ConfigUpdate>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.operation.lock().await;
+    let mut files = state.files.write().await;
+    let previous = files.config.clone();
+    let candidate = update.apply(&previous);
+    candidate.validate().map_err(ApiError::bad_request)?;
+    files
+        .save_config(&candidate)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    files.config = candidate;
+    let view = files.config.redacted();
+    drop(files);
+    Ok(Json(json!({ "ok": true, "config": view })))
+}
+
+async fn start_stack(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.operation.lock().await;
+    let files = state.files.read().await.clone();
+    stack::start(&state.docker, &files.config, &files)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({ "ok": true, "status": status_view(&state).await }),
+    ))
+}
+
+async fn stop_stack(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.operation.lock().await;
+    stack::stop(&state.docker)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({ "ok": true, "status": status_view(&state).await }),
+    ))
+}
+
+async fn update_stack(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.operation.lock().await;
+    let files = state.files.read().await.clone();
+    let restarted = stack::update(&state.docker, &files.config, &files)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "ok": true,
+        "restarted": restarted,
+        "status": status_view(&state).await,
+    })))
+}
+
+async fn logs(
+    State(state): State<AppState>,
+    Path(role): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let tail = query
+        .get("tail")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(200);
+    let text = stack::logs(&state.docker, &role, tail)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "role": role, "logs": text })))
+}

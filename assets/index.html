@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nodus AIO</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
+  body { margin: 0; background: #101418; color: #e6edf3; }
+  main { max-width: 900px; margin: 2rem auto; padding: 0 1rem 3rem; }
+  h1 { font-size: 1.6rem; margin-bottom: .25rem; }
+  h2 { font-size: 1.05rem; margin: 1.6rem 0 .5rem; color: #9ecbff; }
+  p.note { color: #9aa7b4; font-size: .9rem; }
+  .card { background: #17202a; border: 1px solid #2c3a47; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+  .hidden { display: none; }
+  label { display: block; font-size: .85rem; margin: .6rem 0 .2rem; color: #c7d2de; }
+  input, select { width: 100%; box-sizing: border-box; padding: .5rem; border-radius: 6px; border: 1px solid #3a4b5c; background: #0d1319; color: #e6edf3; }
+  input[type=checkbox] { width: auto; margin-right: .4rem; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; }
+  button { background: #2f81f7; border: 0; color: #fff; padding: .55rem .9rem; border-radius: 6px; cursor: pointer; font-weight: 600; margin: .5rem .4rem 0 0; }
+  button.secondary { background: #30363d; }
+  button.danger { background: #b62324; }
+  button:disabled { opacity: .5; cursor: wait; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th, td { text-align: left; padding: .4rem; border-bottom: 1px solid #2c3a47; }
+  .badge { display: inline-block; padding: .1rem .45rem; border-radius: 999px; font-size: .75rem; background: #30363d; }
+  .running .badge, .badge.running { background: #1f6f43; }
+  .exited .badge, .badge.exited { background: #7a2d2d; }
+  pre { background: #0b1015; padding: .75rem; border-radius: 8px; overflow: auto; max-height: 360px; font-size: .78rem; }
+  #error { color: #ff7b72; margin-top: .7rem; white-space: pre-wrap; }
+  .inline { display: flex; gap: .5rem; align-items: center; }
+  .inline select { width: auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Nodus AIO</h1>
+  <p class="note">Master container · configures and runs the Nodus containers on this Docker host.</p>
+  <div id="error"></div>
+
+  <section id="login" class="card hidden">
+    <h2>Unlock</h2>
+    <p class="note">The passphrase is printed once on first boot and stored in the master state volume. Keep this interface private.</p>
+    <label for="passphrase">Passphrase</label>
+    <input id="passphrase" type="password" autocomplete="current-password">
+    <button id="unlock">Unlock</button>
+  </section>
+
+  <section id="app" class="hidden">
+    <div class="card">
+      <h2>Stack</h2>
+      <p id="stack-summary" class="note"></p>
+      <button id="start">Save &amp; start stack</button>
+      <button id="stop" class="danger">Stop stack</button>
+      <button id="update" class="secondary">Pull updates &amp; restart</button>
+      <button id="refresh" class="secondary">Refresh</button>
+      <button id="lock" class="secondary">Lock</button>
+      <div id="containers"></div>
+    </div>
+
+    <div class="card">
+      <h2>Configuration</h2>
+      <label for="domain">Domain</label>
+      <input id="domain" placeholder="nodus.example">
+      <label for="base_url">Public base URL</label>
+      <input id="base_url" placeholder="https://nodus.example">
+      <div class="row">
+        <div><label for="title">Title</label><input id="title"></div>
+        <div><label for="contact_email">Contact email</label><input id="contact_email"></div>
+      </div>
+      <label for="description">Description</label>
+      <input id="description">
+      <div class="row">
+        <div>
+          <label for="tls_mode">TLS</label>
+          <select id="tls_mode">
+            <option value="http">Plain HTTP</option>
+            <option value="proxy">External reverse proxy (plain HTTP origin)</option>
+            <option value="auto">Caddy automatic HTTPS</option>
+          </select>
+        </div>
+        <div>
+          <label for="image_tag">Image tag (backend + web)</label>
+          <input id="image_tag" placeholder="latest or v0.1.0">
+        </div>
+      </div>
+      <div class="row">
+        <div><label for="http_port">Host HTTP port</label><input id="http_port" type="number" min="1" max="65535"></div>
+        <div><label for="https_port">Host HTTPS port (auto TLS)</label><input id="https_port" type="number" min="1" max="65535"></div>
+      </div>
+      <label><input id="auth_secure_cookies" type="checkbox"> Secure session cookies (requires HTTPS public URL)</label>
+
+      <h2>First administrator</h2>
+      <p class="note">Passed only to <code>nodus-api</code> on first deployment. Leave the password blank to keep the stored one.</p>
+      <label for="bootstrap_email">Email</label>
+      <input id="bootstrap_email" type="email">
+      <div class="row">
+        <div><label for="bootstrap_username">Username</label><input id="bootstrap_username"></div>
+        <div><label for="bootstrap_password">Password</label><input id="bootstrap_password" type="password" autocomplete="new-password"></div>
+      </div>
+      <button id="save">Save configuration</button>
+      <p id="config-note" class="note"></p>
+    </div>
+
+    <div class="card">
+      <h2>Logs</h2>
+      <div class="inline">
+        <select id="log-role">
+          <option>postgres</option><option>api</option><option>media</option>
+          <option>feed</option><option>scan</option><option>prune</option>
+          <option>calc</option><option>web</option><option>caddy</option>
+        </select>
+        <button id="load-logs" class="secondary">Load logs</button>
+      </div>
+      <pre id="logs"></pre>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const fields = ['domain','base_url','title','description','contact_email','tls_mode','http_port','https_port','image_tag','bootstrap_email','bootstrap_username'];
+let busy = false;
+
+function showError(message) { $('error').textContent = message || ''; }
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options,
+  });
+  let body = null;
+  try { body = await response.json(); } catch (_) {}
+  if (response.status === 401 && path !== '/api/unlock') { showLogin(); throw new Error('locked'); }
+  if (!response.ok) throw new Error((body && body.error) || ('HTTP ' + response.status));
+  return body;
+}
+function showLogin() { $('app').classList.add('hidden'); $('login').classList.remove('hidden'); }
+function showApp() { $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
+function setBusy(value) {
+  busy = value;
+  for (const id of ['start','stop','update','save','refresh']) $(id).disabled = value;
+}
+function fillConfig(config) {
+  for (const key of fields) {
+    const el = $(key);
+    if (!el) continue;
+    el.value = config[key] ?? '';
+  }
+  $('auth_secure_cookies').checked = !!config.auth_secure_cookies;
+  $('bootstrap_password').placeholder = config.bootstrap_password_set ? '(unchanged)' : '';
+}
+function readConfig() {
+  const config = {};
+  for (const key of fields) config[key] = $(key).value.trim();
+  config.http_port = parseInt($('http_port').value, 10);
+  config.https_port = parseInt($('https_port').value, 10);
+  config.auth_secure_cookies = $('auth_secure_cookies').checked;
+  config.bootstrap_password = $('bootstrap_password').value;
+  return config;
+}
+function renderStatus(status) {
+  showApp();
+  fillConfig(status.config);
+  $('stack-summary').textContent =
+    'Stack: ' + status.stack + ' · images: ' + status.config.backend_image + ':' + status.config.image_tag +
+    (status.docker_error ? ' · Docker: ' + status.docker_error : '');
+  const rows = (status.containers || []).map((c) => {
+    const stateClass = c.state === 'running' ? 'running' : 'exited';
+    const health = c.health ? ' <span class="badge">' + esc(c.health) + '</span>' : '';
+    return '<tr><td>' + esc(c.role) + '</td><td>' + esc(c.name) + '</td><td class="' + stateClass + '"><span class="badge">' + esc(c.state) + '</span>' + health + '</td><td>' + esc(c.image) + '</td></tr>';
+  }).join('');
+  $('containers').innerHTML = rows
+    ? '<table><thead><tr><th>Role</th><th>Container</th><th>State</th><th>Image</th></tr></thead><tbody>' + rows + '</tbody></table>'
+    : '<p class="note">No Nodus containers have been created yet.</p>';
+}
+async function refresh() {
+  try {
+    showError('');
+    const status = await api('/api/status');
+    renderStatus(status);
+  } catch (error) {
+    if (error.message !== 'locked') showError(error.message);
+  }
+}
+async function act(path, body) {
+  if (busy) return;
+  setBusy(true); showError('');
+  try {
+    if (body !== undefined) {
+      await api('/api/config', { method: 'POST', body: JSON.stringify(body) });
+    }
+    const result = await api(path, { method: 'POST', body: '{}' });
+    if (result.status) renderStatus(result.status); else await refresh();
+    if (result.restarted === false) showError('Images pulled; stack was not running, so nothing was restarted.');
+  } catch (error) {
+    if (error.message !== 'locked') showError(error.message);
+  } finally { setBusy(false); }
+}
+
+$('unlock').onclick = async () => {
+  try {
+    await api('/api/unlock', { method: 'POST', body: JSON.stringify({ passphrase: $('passphrase').value }) });
+    $('passphrase').value = '';
+    await refresh();
+  } catch (error) { showError(error.message); }
+};
+$('save').onclick = async () => {
+  setBusy(true); showError('');
+  try {
+    const result = await api('/api/config', { method: 'POST', body: JSON.stringify(readConfig()) });
+    fillConfig(result.config);
+    $('config-note').textContent = 'Saved. Restart the stack to apply changes.';
+    await refresh();
+  } catch (error) { if (error.message !== 'locked') showError(error.message); }
+  finally { setBusy(false); }
+};
+$('start').onclick = () => act('/api/stack/start', readConfig());
+$('stop').onclick = () => act('/api/stack/stop');
+$('update').onclick = () => act('/api/stack/update');
+$('refresh').onclick = () => refresh();
+$('lock').onclick = async () => { await api('/api/lock', { method: 'POST', body: '{}' }); showLogin(); };
+$('load-logs').onclick = async () => {
+  showError('');
+  try {
+    const data = await api('/api/logs/' + encodeURIComponent($('log-role').value) + '?tail=200');
+    $('logs').textContent = data.logs || '(no output)';
+  } catch (error) { if (error.message !== 'locked') showError(error.message); }
+};
+refresh();
+</script>
+</body>
+</html>
