@@ -46,12 +46,12 @@ One container per role, all labelled `nodus.aio.managed=true` and `nodus.aio.rol
 | Role | Image | Notes |
 | --- | --- | --- |
 | `postgres` | `postgres:15-bookworm` | private bridge network, named data volume, healthchecked |
-| `api` | `ghcr.io/nodus-social/nodus-backend:<tag>` | runs `nodus-api`; receives bootstrap admin env |
-| `media` | same backend image | runs `nodus-media` |
-| `feed` | same backend image | runs `nodus-feed` |
-| `scan` | same backend image | runs `nodus-scan` |
-| `prune` | same backend image | runs `nodus-prune` |
-| `calc` | same backend image | runs `nodus-calc` |
+| `api` | `ghcr.io/nodus-social/nodus-backend-api:<tag>` | runs `nodus-api`; receives bootstrap admin env |
+| `media` | `ghcr.io/nodus-social/nodus-backend-media:<tag>` | runs `nodus-media` |
+| `feed` | `ghcr.io/nodus-social/nodus-backend-feed:<tag>` | runs `nodus-feed` |
+| `scan` | `ghcr.io/nodus-social/nodus-backend-scan:<tag>` | runs `nodus-scan` |
+| `prune` | `ghcr.io/nodus-social/nodus-backend-prune:<tag>` | runs `nodus-prune` |
+| `calc` | `ghcr.io/nodus-social/nodus-backend-calc:<tag>` | runs `nodus-calc` |
 | `web` | `ghcr.io/nodus-social/nodus-web:<tag>` | runs `nodus-web-server` (SSR shell + bundle) |
 | `caddy` | same web image | runs Caddy as root in the container; only published ingress |
 
@@ -95,7 +95,8 @@ The wizard edits:
   - `auto` — Caddy obtains certificates for the domain automatically; the host maps
     `http_port` -> 80 and `https_port` -> 443 (defaults 80/443, needs public reachability
     for ACME);
-- **Image tag** — tag pulled from `ghcr.io/nodus-social/nodus-backend` and
+- **Image tag** — tag pulled from the six role images
+  `ghcr.io/nodus-social/nodus-backend-{api,media,feed,scan,prune,calc}` and
   `ghcr.io/nodus-social/nodus-web` (default `latest`, or a release like `v0.1.0`);
 - **First administrator** — email, username and password, passed only to `nodus-api` on
   first deployment (several roles racing to create the same account trips a unique index).
@@ -148,7 +149,7 @@ owner must relink/allow this repository to publish to the same package name.
   (`nodus-aio-*`). Rootless Podman/Docker needs `DOCKER_SOCKET` pointed at the user socket
   and matching socket permissions.
 - The generated Caddyfile assumes the published `nodus-web` image layout (`/srv/nodus`
-  bundle, Caddy binary) and `nodus-backend` role binaries.
+  bundle, Caddy binary) and the per-role `nodus-backend-<role>` images.
 - Back up `nodus-aio-state`, `nodus-aio-data` and `nodus-aio-postgres` (or `pg_dump`) before
   host maintenance; the API does not implement backup/restore yet.
 - The master HTTP interface is plain HTTP on port 8080; keep it loopback/private or front

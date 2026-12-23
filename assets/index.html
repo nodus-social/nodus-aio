@@ -165,7 +165,8 @@ function renderStatus(status) {
   showApp();
   fillConfig(status.config);
   $('stack-summary').textContent =
-    'Stack: ' + status.stack + ' · images: ' + status.config.backend_image + ':' + status.config.image_tag +
+    'Stack: ' + status.stack + ' · images: ' + status.config.backend_image + '-{api,media,feed,scan,prune,calc}:' + status.config.image_tag +
+    ' · web: ' + status.config.web_image + ':' + status.config.image_tag +
     (status.docker_error ? ' · Docker: ' + status.docker_error : '');
   const rows = (status.containers || []).map((c) => {
     const stateClass = c.state === 'running' ? 'running' : 'exited';

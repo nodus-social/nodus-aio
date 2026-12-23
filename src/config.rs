@@ -162,8 +162,9 @@ impl Config {
         Ok(())
     }
 
-    pub fn backend_image_ref(&self) -> String {
-        format!("{}:{}", self.backend_image, self.image_tag)
+    /// Role-specific backend image reference: `<backend_image>-<role>:<image_tag>`.
+    pub fn backend_image_ref(&self, role: &str) -> String {
+        format!("{}-{role}:{}", self.backend_image, self.image_tag)
     }
 
     pub fn web_image_ref(&self) -> String {

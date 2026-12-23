@@ -28,6 +28,8 @@ pub const ROLES: [&str; 9] = [
     "postgres", "api", "media", "feed", "scan", "prune", "calc", "web", "caddy",
 ];
 
+pub const BACKEND_ROLES: [&str; 6] = ["api", "media", "feed", "scan", "prune", "calc"];
+
 const CADDYFILE_TEMPLATE: &str = include_str!("../assets/Caddyfile.template");
 
 /// Container name for a role. Master and sibling names share the `nodus-aio-` prefix.
@@ -113,7 +115,6 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
         "nodus.aio.role": role,
     });
     let base_env = common_env(config, secrets);
-    let backend = config.backend_image_ref();
     let web = config.web_image_ref();
 
     let parts: ContainerParts = match role {
@@ -137,7 +138,7 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
             Vec::new(),
         ),
         "api" => (
-            backend,
+            config.backend_image_ref("api"),
             vec!["nodus-api".to_owned()],
             {
                 let mut e = base_env.clone();
@@ -158,7 +159,7 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
             Vec::new(),
         ),
         "media" => (
-            backend,
+            config.backend_image_ref("media"),
             vec!["nodus-media".to_owned()],
             {
                 let mut e = base_env.clone();
@@ -178,7 +179,7 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
             Vec::new(),
         ),
         "feed" => (
-            backend,
+            config.backend_image_ref("feed"),
             vec!["nodus-feed".to_owned()],
             {
                 let mut e = base_env.clone();
@@ -199,7 +200,7 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
             Vec::new(),
         ),
         "scan" => (
-            backend,
+            config.backend_image_ref("scan"),
             vec!["nodus-scan".to_owned()],
             {
                 let mut e = base_env.clone();
@@ -218,7 +219,7 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
             Vec::new(),
         ),
         "prune" => (
-            backend,
+            config.backend_image_ref("prune"),
             vec!["nodus-prune".to_owned()],
             {
                 let mut e = base_env.clone();
@@ -237,7 +238,7 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
             Vec::new(),
         ),
         "calc" => (
-            backend,
+            config.backend_image_ref("calc"),
             vec!["nodus-calc".to_owned()],
             {
                 let mut e = base_env.clone();
@@ -417,15 +418,18 @@ pub async fn ensure_images(
     config: &Config,
     force_pull: bool,
 ) -> Result<(), DockerError> {
-    for image in [
-        config.postgres_image.as_str(),
-        &config.backend_image_ref(),
-        &config.web_image_ref(),
-    ] {
+    let mut images = vec![config.postgres_image.clone()];
+    images.extend(
+        BACKEND_ROLES
+            .iter()
+            .map(|role| config.backend_image_ref(role)),
+    );
+    images.push(config.web_image_ref());
+    for image in images {
         if force_pull {
-            docker.pull_image(image).await?;
+            docker.pull_image(&image).await?;
         } else {
-            docker.ensure_image(image).await?;
+            docker.ensure_image(&image).await?;
         }
     }
     Ok(())
@@ -592,6 +596,35 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("NODUS_BOOTSTRAP_")));
+    }
+
+    #[test]
+    fn backend_roles_use_role_specific_images() {
+        let config = Config {
+            backend_image: "registry.example/nodus/backend".into(),
+            image_tag: "v1.2.3".into(),
+            ..Config::default()
+        };
+        let secrets = state();
+        for role in BACKEND_ROLES {
+            let spec = container_spec(role, &config, &secrets);
+            assert_eq!(
+                spec["Image"],
+                format!("registry.example/nodus/backend-{role}:v1.2.3")
+            );
+        }
+        assert_eq!(
+            container_spec("postgres", &config, &secrets)["Image"],
+            "postgres:15-bookworm"
+        );
+        assert_eq!(
+            container_spec("web", &config, &secrets)["Image"],
+            "ghcr.io/nodus-social/nodus-web:v1.2.3"
+        );
+        assert_eq!(
+            container_spec("caddy", &config, &secrets)["Image"],
+            "ghcr.io/nodus-social/nodus-web:v1.2.3"
+        );
     }
 
     #[test]
