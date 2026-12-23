@@ -82,23 +82,18 @@ fn common_env(config: &Config, secrets: &StateFiles) -> Vec<String> {
 }
 
 /// Bootstrap credentials go only to the API role: several roles provisioning the same
-/// account at once would race the unique local-username index.
+/// account at once would race the unique local-username index. Config validation requires
+/// all three or none, so the API never sees a partial triple.
 fn push_bootstrap_env(env: &mut Vec<String>, config: &Config) {
-    if !config.bootstrap_email.is_empty() {
-        env.push(format!("NODUS_BOOTSTRAP_EMAIL={}", config.bootstrap_email));
+    let email = config.bootstrap_email.trim();
+    let username = config.bootstrap_username.trim();
+    let password = config.bootstrap_password.trim();
+    if email.is_empty() || username.is_empty() || password.is_empty() {
+        return;
     }
-    if !config.bootstrap_username.is_empty() {
-        env.push(format!(
-            "NODUS_BOOTSTRAP_USERNAME={}",
-            config.bootstrap_username
-        ));
-    }
-    if !config.bootstrap_password.is_empty() {
-        env.push(format!(
-            "NODUS_BOOTSTRAP_PASSWORD={}",
-            config.bootstrap_password
-        ));
-    }
+    env.push(format!("NODUS_BOOTSTRAP_EMAIL={email}"));
+    env.push(format!("NODUS_BOOTSTRAP_USERNAME={username}"));
+    env.push(format!("NODUS_BOOTSTRAP_PASSWORD={password}"));
 }
 
 type ContainerParts = (
@@ -264,14 +259,26 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
         "web" => (
             web,
             vec!["nodus-web-server".to_owned()],
-            {
-                let mut e = base_env.clone();
-                e.push(format!("NODUS_LISTEN=unix:{SOCKET_DIR}/shell.sock"));
-                e.push("NODUS_ASSET_DIR=/srv/nodus".to_owned());
-                e.push("NODUS_SESSIONS=/var/lib/nodus/sessions.json".to_owned());
-                e.push(format!("NODUS_INSTANCE_HOST={}", config.domain));
-                e
-            },
+            vec![
+                format!("NODUS_DOMAIN={}", config.domain),
+                format!("NODUS_BASE_URL={}", config.base_url),
+                format!("NODUS_TITLE={}", config.title),
+                format!("NODUS_DESCRIPTION={}", config.description),
+                format!("NODUS_CONTACT_EMAIL={}", config.contact_email),
+                format!(
+                    "NODUS_AUTH_SECURE_COOKIES={}",
+                    if config.auth_secure_cookies {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                ),
+                format!("NODUS_INSTANCE_HOST={}", config.domain),
+                format!("NODUS_LISTEN=unix:{SOCKET_DIR}/shell.sock"),
+                "NODUS_ASSET_DIR=/srv/nodus".to_owned(),
+                "NODUS_SESSIONS=/var/lib/nodus/sessions.json".to_owned(),
+                "RUST_LOG=info".to_owned(),
+            ],
             vec![
                 format!("{VOL_DATA}:/var/lib/nodus"),
                 format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
@@ -370,6 +377,25 @@ pub async fn remove_all(docker: &Docker) -> Result<(), DockerError> {
     Ok(())
 }
 
+/// Removes stale Unix sockets left in the shared directory by killed containers. Called
+/// only while (re)creating the stack, never on a master restart.
+fn clear_stale_sockets() -> Result<(), String> {
+    let dir = Path::new(SOCKET_DIR);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("read {SOCKET_DIR}: {error}")),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read {SOCKET_DIR}: {e}"))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "sock") {
+            std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Ensures the network and every named volume the stack uses exist.
 pub async fn ensure_prerequisites(docker: &Docker) -> Result<(), DockerError> {
     docker.ensure_network(NETWORK).await?;
@@ -407,7 +433,7 @@ pub async fn ensure_images(
 
 async fn wait_for_postgres(docker: &Docker) -> Result<(), String> {
     let name = container_name("postgres");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
         match docker.inspect_container(&name).await {
             Ok(Some(info)) => {
@@ -439,6 +465,7 @@ pub async fn start(docker: &Docker, config: &Config, secrets: &StateFiles) -> Re
         .await
         .map_err(|e| e.to_string())?;
     remove_all(docker).await.map_err(|e| e.to_string())?;
+    clear_stale_sockets()?;
 
     // Postgres first: every other role migrates/connects at boot.
     let postgres_name = container_name("postgres");
@@ -509,16 +536,6 @@ pub async fn status(docker: &Docker) -> Result<Vec<ContainerInfo>, String> {
     let mut containers = docker.list_managed().await.map_err(|e| e.to_string())?;
     containers.sort_by_key(|c| role_order(&c.role));
     Ok(containers)
-}
-
-pub async fn logs(docker: &Docker, role: &str, tail: u32) -> Result<String, String> {
-    if !is_known_role(role) {
-        return Err(format!("unknown service: {role}"));
-    }
-    docker
-        .logs(&container_name(role), tail.clamp(1, 2000))
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

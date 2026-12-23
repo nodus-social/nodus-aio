@@ -59,11 +59,14 @@ Only Caddy publishes host ports. The services, the shell and Caddy share a named
 `/var/run/app`:
 
 - `api.sock`, `media.sock`, `feed.sock`, `shell.sock` are the ingress backends;
-- `api-telemetry.sock`, `media-telemetry.sock`, `feed-telemetry.sock`, `scan.sock`,
-  `prune.sock`, `calc.sock` are the telemetry/trigger sockets the API reads.
+- `api-telemetry.sock` is exposed by the API, and `media-telemetry.sock`,
+  `feed-telemetry.sock`, `scan.sock`, `prune.sock`, `calc.sock` are the telemetry/trigger
+  sockets the API reads.
 
-All service containers run as uid 10001 (`nodus`), so the master prepares the socket
-directory with that owner and clears stale sockets on every boot.
+The roles that touch `/var/run/app` run as uid 10001 (`nodus`); Caddy explicitly runs as
+root to bind 80/443, and Postgres runs as the postgres image's own user. The master prepares
+the socket directory with uid 10001 and clears stale sockets only when it recreates the
+stack, never on a master restart.
 
 ### Volumes
 
@@ -110,7 +113,7 @@ The wizard uses the same JSON API:
 | --- | --- | --- |
 | `GET /api/health` | none | liveness/version |
 | `POST /api/unlock` | passphrase | sets the session cookie |
-| `POST /api/lock` | cookie | clears the session |
+| `POST /api/lock` | none | clears the session cookie |
 | `GET /api/status` | cookie | stack/container state and redacted config |
 | `POST /api/config` | cookie | validate and save config |
 | `POST /api/stack/start` | cookie | recreate and start the stack |
@@ -134,9 +137,10 @@ owner must relink/allow this repository to publish to the same package name.
 
 ## Requirements and limitations
 
-- **Docker Engine / compatible API over a Unix socket** (`/var/run/docker.sock` by
-  default, override with `DOCKER_SOCKET`). The master mounts the socket and runs as root
-  inside its container; sibling containers never receive the socket.
+- **Docker Engine / compatible API v1.41 over a Unix socket** (`/var/run/docker.sock` by
+  default, override with `DOCKER_SOCKET`; Docker Engine 20.10–28 and Podman's compat API
+  are the supported range). The master mounts the socket and runs as root inside its
+  container; sibling containers never receive the socket.
 - **Linux host** is the tested target. Named-volume Unix sockets usually work under Docker
   Desktop's Linux VM, but host bind mounts across macOS/Windows filesystems do not support
   Unix-domain sockets reliably.

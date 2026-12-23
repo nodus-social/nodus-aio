@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -87,11 +87,56 @@ impl Config {
         if self.domain.trim().is_empty() {
             return Err("domain must not be empty".into());
         }
+        if !self
+            .domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            || self.domain.starts_with('.')
+            || self.domain.ends_with('.')
+            || self.domain.contains("..")
+        {
+            return Err("domain must be a hostname (letters, digits, hyphen, dot)".into());
+        }
         if self.base_url.trim().is_empty() {
             return Err("base_url must not be empty".into());
         }
         if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
             return Err("base_url must start with http:// or https://".into());
+        }
+        if self
+            .base_url
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\n' || c == '\r')
+        {
+            return Err("base_url must not contain whitespace".into());
+        }
+        if !self.contact_email.is_empty()
+            && self.contact_email.chars().any(|c| {
+                c.is_whitespace()
+                    || c == '{'
+                    || c == '}'
+                    || c == '"'
+                    || c == '`'
+                    || c == '\\'
+                    || c == '\n'
+                    || c == '\r'
+            })
+        {
+            return Err(
+                "contact_email must not contain whitespace, quotes, backticks or braces".into(),
+            );
+        }
+        let bootstrap = [
+            &self.bootstrap_email,
+            &self.bootstrap_username,
+            &self.bootstrap_password,
+        ];
+        let bootstrap_set = bootstrap.iter().filter(|v| !v.trim().is_empty()).count();
+        if bootstrap_set != 0 && bootstrap_set != 3 {
+            return Err(
+                "bootstrap email, username and password must be set together or all left empty"
+                    .into(),
+            );
         }
         if self.image_tag.trim().is_empty() {
             return Err("image_tag must not be empty".into());
@@ -218,6 +263,15 @@ impl Default for ConfigUpdate {
 
 impl ConfigUpdate {
     pub fn apply(self, previous: &Config) -> Config {
+        let clear_bootstrap =
+            self.bootstrap_email.trim().is_empty() && self.bootstrap_username.trim().is_empty();
+        let bootstrap_password = if clear_bootstrap {
+            String::new()
+        } else if self.bootstrap_password.is_empty() {
+            previous.bootstrap_password.clone()
+        } else {
+            self.bootstrap_password.clone()
+        };
         Config {
             domain: self.domain,
             base_url: self.base_url,
@@ -227,11 +281,7 @@ impl ConfigUpdate {
             auth_secure_cookies: self.auth_secure_cookies,
             bootstrap_email: self.bootstrap_email,
             bootstrap_username: self.bootstrap_username,
-            bootstrap_password: if self.bootstrap_password.is_empty() {
-                previous.bootstrap_password.clone()
-            } else {
-                self.bootstrap_password
-            },
+            bootstrap_password,
             tls_mode: self.tls_mode,
             http_port: self.http_port,
             https_port: self.https_port,
@@ -270,7 +320,14 @@ fn state_err(context: &str, error: impl std::fmt::Display) -> StateError {
 }
 
 fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
-    fs::write(path, contents)?;
+    use std::io::Write as _;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
 }
 
@@ -397,9 +454,17 @@ pub fn render_caddyfile(template: &str, config: &Config) -> Result<String, Strin
             // The caddy container runs as root and listens on the standard 80/443 inside;
             // the master maps the configured host ports onto them. Auto TLS needs public
             // reachability on the configured ports for the ACME challenges.
-            let global = "{\n\tadmin off\n\tstorage file_system /var/lib/nodus/caddy\n}";
+            let email = config.contact_email.trim();
+            let email_line = if email.is_empty() {
+                String::new()
+            } else {
+                format!("\n\temail {email}")
+            };
+            let global = format!(
+                "{{\n\tadmin off\n\tstorage file_system /var/lib/nodus/caddy{email_line}\n}}"
+            );
             let site = format!("https://{}", config.domain.trim());
-            (global.to_owned(), site)
+            (global, site)
         }
     };
     let rendered = template
@@ -457,13 +522,40 @@ mod tests {
     }
 
     #[test]
+    fn argues_about_partial_bootstrap_and_bad_domains() {
+        let partial = Config {
+            bootstrap_email: "admin@example.test".into(),
+            ..Config::default()
+        };
+        assert!(partial.validate().is_err());
+        let full = Config {
+            bootstrap_email: "admin@example.test".into(),
+            bootstrap_username: "admin".into(),
+            bootstrap_password: "secret".into(),
+            ..Config::default()
+        };
+        assert!(full.validate().is_ok());
+        let bad_domain = Config {
+            domain: "nodus.example:8443".into(),
+            ..Config::default()
+        };
+        assert!(bad_domain.validate().is_err());
+    }
+
+    #[test]
     fn config_update_keeps_password_when_blank() {
         let previous = Config {
             bootstrap_password: "secret".into(),
             ..Config::default()
         };
-        let update = ConfigUpdate::default();
+        let update = ConfigUpdate {
+            bootstrap_email: "admin@example.test".into(),
+            bootstrap_username: "admin".into(),
+            ..ConfigUpdate::default()
+        };
         assert_eq!(update.apply(&previous).bootstrap_password, "secret");
+        let cleared = ConfigUpdate::default().apply(&previous);
+        assert_eq!(cleared.bootstrap_password, "");
     }
 
     #[test]

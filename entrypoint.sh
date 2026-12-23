@@ -11,8 +11,9 @@ STATE_DIR="${NODUS_AIO_STATE_DIR:-/var/lib/nodus-aio}"
 install -d -m 0775 "${SOCKET_DIR}"
 chown 10001:10001 "${SOCKET_DIR}"
 chmod 0775 "${SOCKET_DIR}"
-# A killed service leaves its socket behind; every boot starts from a clean directory.
-rm -f "${SOCKET_DIR}"/*.sock
+# Do not delete sockets here: a master restart must not unlink the sockets of running
+# sibling containers. Stale sockets are cleared by the control plane when it recreates
+# the stack (`stack::start`).
 
 install -d -m 0775 "${CADDY_DIR}"
 install -d -m 0700 "${STATE_DIR}"

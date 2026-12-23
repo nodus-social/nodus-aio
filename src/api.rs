@@ -118,6 +118,13 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
     })
 }
 
+fn session_cookie(token: &str, secure: bool) -> String {
+    format!(
+        "{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
 fn same_secret(a: &str, b: &str) -> bool {
     let a = a.as_bytes();
     let b = b.as_bytes();
@@ -154,6 +161,7 @@ struct UnlockRequest {
 
 async fn unlock(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<UnlockRequest>,
 ) -> Result<Response, ApiError> {
     let expected = state.files.read().await.passphrase.clone();
@@ -164,8 +172,18 @@ async fn unlock(
         });
     }
     let token = Uuid::new_v4().simple().to_string();
-    state.sessions.lock().await.insert(token.clone());
-    let cookie = format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/");
+    {
+        let mut sessions = state.sessions.lock().await;
+        if sessions.len() >= 64 {
+            sessions.clear();
+        }
+        sessions.insert(token.clone());
+    }
+    let secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
+    let cookie = session_cookie(&token, secure);
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
 }
 
@@ -264,12 +282,33 @@ async fn logs(
     Path(role): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if !stack::is_known_role(&role) {
+        return Err(ApiError::bad_request(format!("unknown service: {role}")));
+    }
     let tail = query
         .get("tail")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(200);
-    let text = stack::logs(&state.docker, &role, tail)
+    let text = state
+        .docker
+        .logs(&stack::container_name(&role), tail.clamp(1, 2000))
         .await
-        .map_err(ApiError::bad_request)?;
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     Ok(Json(json!({ "role": role, "logs": text })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_cookie_is_strict_and_secure_only_when_asked() {
+        let plain = session_cookie("tok", false);
+        assert_eq!(
+            plain,
+            "nodus_aio_session=tok; HttpOnly; SameSite=Strict; Path=/"
+        );
+        let secure = session_cookie("tok", true);
+        assert!(secure.ends_with("Path=/; Secure"));
+    }
 }
