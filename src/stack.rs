@@ -28,6 +28,11 @@ pub const ROLES: [&str; 9] = [
     "postgres", "api", "media", "feed", "scan", "prune", "calc", "web", "caddy",
 ];
 
+/// Revision of the container layout the master creates. Containers labelled with an
+/// older or missing revision predate the current architecture (for example the single
+/// umbrella image) and are replaced on start/update.
+pub const STACK_REVISION: &str = "per-role-v1";
+
 pub const BACKEND_ROLES: [&str; 6] = ["api", "media", "feed", "scan", "prune", "calc"];
 
 const CADDYFILE_TEMPLATE: &str = include_str!("../assets/Caddyfile.template");
@@ -113,6 +118,7 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
     let labels = json!({
         "nodus.aio.managed": "true",
         "nodus.aio.role": role,
+        "nodus.aio.revision": STACK_REVISION,
     });
     let base_env = common_env(config, secrets);
     let web = config.web_image_ref();
@@ -370,10 +376,37 @@ fn write_caddyfile(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes every managed container; force removal tolerates running ones.
-pub async fn remove_all(docker: &Docker) -> Result<(), DockerError> {
+/// Names of every container the master acts on: the known role names in reverse role
+/// order followed by any other managed containers (legacy or outdated generations),
+/// deduplicated.
+async fn managed_container_names(docker: &Docker) -> Result<Vec<String>, DockerError> {
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for role in ROLES.iter().rev() {
-        docker.remove_container(&container_name(role)).await?;
+        let name = container_name(role);
+        if seen.insert(name.clone()) {
+            names.push(name);
+        }
+    }
+    for container in docker.list_managed().await? {
+        if !container.name.is_empty() && seen.insert(container.name.clone()) {
+            names.push(container.name);
+        }
+    }
+    Ok(names)
+}
+
+/// True when any managed container was created by an older stack revision (or lacks
+/// the revision label entirely, as containers from the umbrella-image architecture do).
+pub fn is_stack_outdated(containers: &[ContainerInfo]) -> bool {
+    containers.iter().any(|c| c.revision != STACK_REVISION)
+}
+
+/// Removes every managed container, including legacy ones; force removal tolerates
+/// running containers.
+pub async fn remove_all(docker: &Docker) -> Result<(), DockerError> {
+    for name in managed_container_names(docker).await? {
+        docker.remove_container(&name).await?;
     }
     Ok(())
 }
@@ -502,16 +535,20 @@ pub async fn start(docker: &Docker, config: &Config, secrets: &StateFiles) -> Re
 }
 
 pub async fn stop(docker: &Docker) -> Result<(), String> {
-    for role in ROLES.iter().rev() {
+    for name in managed_container_names(docker)
+        .await
+        .map_err(|e| e.to_string())?
+    {
         docker
-            .stop_container(&container_name(role))
+            .stop_container(&name)
             .await
             .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-/// Pulls fresh images and restarts the stack if it was running.
+/// Pulls fresh images and restarts the stack if it was running or any existing managed
+/// container predates `STACK_REVISION` (so old containers are replaced).
 pub async fn update(
     docker: &Docker,
     config: &Config,
@@ -524,16 +561,13 @@ pub async fn update(
     ensure_images(docker, config, true)
         .await
         .map_err(|e| e.to_string())?;
-    let running = docker
-        .list_managed()
-        .await
-        .map_err(|e| e.to_string())?
-        .iter()
-        .any(|c| c.state == "running");
-    if running {
+    let containers = docker.list_managed().await.map_err(|e| e.to_string())?;
+    let running = containers.iter().any(|c| c.state == "running");
+    let restart = running || is_stack_outdated(&containers);
+    if restart {
         start(docker, config, secrets).await?;
     }
-    Ok(running)
+    Ok(restart)
 }
 
 pub async fn status(docker: &Docker) -> Result<Vec<ContainerInfo>, String> {
@@ -625,6 +659,46 @@ mod tests {
             container_spec("caddy", &config, &secrets)["Image"],
             "ghcr.io/nodus-social/nodus-web:v1.2.3"
         );
+    }
+
+    #[test]
+    fn every_role_is_labelled_with_the_current_revision() {
+        let config = Config::default();
+        let secrets = state();
+        for role in ROLES {
+            let spec = container_spec(role, &config, &secrets);
+            let labels = spec["Labels"].as_object().unwrap();
+            assert_eq!(labels["nodus.aio.managed"], "true");
+            assert_eq!(labels["nodus.aio.role"], role);
+            assert_eq!(labels["nodus.aio.revision"], STACK_REVISION);
+        }
+    }
+
+    fn container(role: &str, revision: &str) -> ContainerInfo {
+        ContainerInfo {
+            name: container_name(role),
+            role: role.to_owned(),
+            revision: revision.to_owned(),
+            image: "image:tag".to_owned(),
+            state: "running".to_owned(),
+            status: "Up".to_owned(),
+            health: None,
+        }
+    }
+
+    #[test]
+    fn stack_is_outdated_when_a_container_lacks_the_current_revision() {
+        assert!(!is_stack_outdated(&[]));
+        assert!(!is_stack_outdated(&[
+            container("postgres", STACK_REVISION),
+            container("api", STACK_REVISION),
+        ]));
+        // Containers from the previous umbrella-image architecture have no revision label.
+        assert!(is_stack_outdated(&[
+            container("postgres", STACK_REVISION),
+            container("legacy", ""),
+        ]));
+        assert!(is_stack_outdated(&[container("api", "per-role-v0")]));
     }
 
     #[test]

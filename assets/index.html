@@ -13,6 +13,7 @@
   p.note { color: #9aa7b4; font-size: .9rem; }
   .card { background: #17202a; border: 1px solid #2c3a47; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
   .hidden { display: none; }
+  .warning { background: #3d2a10; border: 1px solid #b58b2a; border-radius: 8px; padding: .75rem; margin: .6rem 0; color: #f0d08a; }
   label { display: block; font-size: .85rem; margin: .6rem 0 .2rem; color: #c7d2de; }
   input, select { width: 100%; box-sizing: border-box; padding: .5rem; border-radius: 6px; border: 1px solid #3a4b5c; background: #0d1319; color: #e6edf3; }
   input[type=checkbox] { width: auto; margin-right: .4rem; }
@@ -50,6 +51,7 @@
     <div class="card">
       <h2>Stack</h2>
       <p id="stack-summary" class="note"></p>
+      <div id="outdated-warning" class="warning hidden"></div>
       <button id="start">Save &amp; start stack</button>
       <button id="stop" class="danger">Stop stack</button>
       <button id="update" class="secondary">Pull updates &amp; restart</button>
@@ -168,6 +170,14 @@ function renderStatus(status) {
     'Stack: ' + status.stack + ' · images: ' + status.config.backend_image + '-{api,media,feed,scan,prune,calc}:' + status.config.image_tag +
     ' · web: ' + status.config.web_image + ':' + status.config.image_tag +
     (status.docker_error ? ' · Docker: ' + status.docker_error : '');
+  const warning = $('outdated-warning');
+  if (status.outdated_stack) {
+    warning.textContent = 'Outdated Nodus containers were found on this host. Click "Pull updates & restart" (or "Save & start stack") to replace them with the current per-role stack (revision ' + (status.stack_revision ?? '') + ').';
+    warning.classList.remove('hidden');
+  } else {
+    warning.textContent = '';
+    warning.classList.add('hidden');
+  }
   const rows = (status.containers || []).map((c) => {
     const stateClass = c.state === 'running' ? 'running' : 'exited';
     const health = c.health ? ' <span class="badge">' + esc(c.health) + '</span>' : '';

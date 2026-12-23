@@ -41,7 +41,8 @@ The passphrase is stored in the `nodus-aio-state` volume at
 
 ## Containers the master runs
 
-One container per role, all labelled `nodus.aio.managed=true` and `nodus.aio.role=<role>`:
+One container per role, all labelled `nodus.aio.managed=true`, `nodus.aio.role=<role>`
+and `nodus.aio.revision=per-role-v1` (the current stack revision):
 
 | Role | Image | Notes |
 | --- | --- | --- |
@@ -103,8 +104,9 @@ The wizard edits:
   Leaving the password blank on a later save keeps the stored one.
 
 `POST /api/config` saves the settings; `POST /api/stack/start` recreates containers from the
-saved config. `POST /api/stack/stop` stops them in reverse order. `POST /api/stack/update`
-pulls the configured images and restarts the stack if it was running.
+saved config. `POST /api/stack/stop` stops every managed container (known roles in reverse order).
+`POST /api/stack/update` pulls the configured images and restarts the stack if it was
+running or if any managed container is outdated (see below).
 
 ### API
 
@@ -119,11 +121,33 @@ The wizard uses the same JSON API:
 | `POST /api/config` | cookie | validate and save config |
 | `POST /api/stack/start` | cookie | recreate and start the stack |
 | `POST /api/stack/stop` | cookie | stop every managed container |
-| `POST /api/stack/update` | cookie | pull images, restart if running |
+| `POST /api/stack/update` | cookie | pull images, restart if running or outdated |
 | `GET /api/logs/{role}?tail=200` | cookie | container logs (stdout+stderr) |
 
 The passphrase exchange sets an `HttpOnly; SameSite=Strict` cookie; sessions live in
 master memory and require unlocking again after a master restart.
+
+`GET /api/status` includes `stack_revision` (the revision this master creates) and
+`outdated_stack`, which is `true` whenever any managed container carries a different or
+missing `nodus.aio.revision` label.
+
+## Upgrading and old containers
+
+Each container the master creates is labelled with the stack revision
+(`nodus.aio.revision=per-role-v1`). Containers from the previous single-image
+architecture carry `nodus.aio.managed=true` but no revision label; the master treats any
+managed container with a missing or older revision as outdated.
+
+- `GET /api/status` sets `outdated_stack: true`, and the wizard shows a warning prompting
+  **Pull updates & restart** (or **Save & start stack**).
+- `POST /api/stack/update` pulls the configured images and recreates the whole stack when
+  the stack is running *or* any managed container is outdated, replacing legacy
+  umbrella-image containers with the per-role containers.
+- `POST /api/stack/update` returns `restarted: false` only when the stack was stopped and
+  every managed container already has the current revision.
+- Removal and stop enumerate both the known role names and every managed container
+  reported by Docker (`nodus.aio.managed=true`), so legacy or renamed containers are
+  cleaned up rather than left behind.
 
 ## Published image and package
 

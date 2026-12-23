@@ -43,6 +43,7 @@ fn err(status: u16, message: impl Into<String>) -> DockerError {
 pub struct ContainerInfo {
     pub name: String,
     pub role: String,
+    pub revision: String,
     pub image: String,
     pub state: String,
     pub status: String,
@@ -286,6 +287,11 @@ impl Docker {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let revision = value
+            .pointer("/Config/Labels/nodus.aio.revision")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let image = value
             .pointer("/Config/Image")
             .and_then(Value::as_str)
@@ -313,6 +319,7 @@ impl Docker {
                 .trim_start_matches('/')
                 .to_owned(),
             role,
+            revision,
             image,
             state,
             status: status_text,
@@ -364,6 +371,12 @@ impl Docker {
                 .and_then(|l| l.get("nodus.aio.role"))
                 .cloned()
                 .unwrap_or_default();
+            let revision = s
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("nodus.aio.revision"))
+                .cloned()
+                .unwrap_or_default();
             let health = self
                 .inspect_container(&name)
                 .await
@@ -373,6 +386,7 @@ impl Docker {
             out.push(ContainerInfo {
                 name,
                 role,
+                revision,
                 image: s.image,
                 state: s.state,
                 status: s.status,

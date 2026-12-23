@@ -217,6 +217,8 @@ async fn status_view(state: &AppState) -> serde_json::Value {
         "config": files.config.redacted(),
         "containers": containers,
         "stack": stack_state,
+        "stack_revision": stack::STACK_REVISION,
+        "outdated_stack": stack::is_stack_outdated(&containers),
         "docker_error": docker_error,
     })
 }
