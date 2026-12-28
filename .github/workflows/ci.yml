@@ -21,11 +21,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Toolchain components
         run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy && rustup default 1.101.0
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: aio-ci
+          cache-on-failure: true
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

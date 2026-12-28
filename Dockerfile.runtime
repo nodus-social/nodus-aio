@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+
+# Thin runtime image layered on the binary compiled by the CI `build` job
+# (see `.github/workflows/docker.yml`). For local full builds use `Dockerfile`.
+FROM debian:bookworm-slim AS runtime
+ENV DEBIAN_FRONTEND=noninteractive \
+    NODUS_AIO_STATE_DIR=/var/lib/nodus-aio \
+    NODUS_AIO_BIND=0.0.0.0:8080 \
+    DOCKER_SOCKET=/var/run/docker.sock
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl tini \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --chmod=0755 --from=binaries /nodus-aio /usr/local/bin/nodus-aio
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint
+
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8080/api/health >/dev/null || exit 1
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint"]
