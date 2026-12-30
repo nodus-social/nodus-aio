@@ -5,6 +5,7 @@
 //! Unlocking exchanges it for an HttpOnly session cookie kept in memory.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
@@ -20,6 +21,7 @@ use uuid::Uuid;
 
 use crate::config::{ConfigUpdate, StateFiles};
 use crate::docker::Docker;
+use crate::self_manage;
 use crate::stack;
 
 const COOKIE_NAME: &str = "nodus_aio_session";
@@ -31,15 +33,17 @@ pub struct AppState {
     pub sessions: Arc<Mutex<HashSet<String>>>,
     pub operation: Arc<Mutex<()>>,
     pub docker: Docker,
+    pub socket: PathBuf,
 }
 
 impl AppState {
-    pub fn new(files: StateFiles, docker: Docker) -> Self {
+    pub fn new(files: StateFiles, docker: Docker, socket: PathBuf) -> Self {
         Self {
             files: Arc::new(RwLock::new(files)),
             sessions: Arc::new(Mutex::new(HashSet::new())),
             operation: Arc::new(Mutex::new(())),
             docker,
+            socket,
         }
     }
 }
@@ -53,6 +57,13 @@ impl ApiError {
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             message: message.into(),
         }
     }
@@ -78,6 +89,8 @@ pub fn router(state: AppState) -> Router {
         .route("/stack/start", post(start_stack))
         .route("/stack/stop", post(stop_stack))
         .route("/stack/update", post(update_stack))
+        .route("/master/restart", post(restart_master))
+        .route("/master/update", post(update_master))
         .route("/logs/{role}", get(logs))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -210,11 +223,13 @@ async fn status_view(state: &AppState) -> serde_json::Value {
     } else {
         "absent"
     };
+    let master = self_manage::master_status(&state.docker, &files.config).await;
     json!({
         "locked": false,
         "version": env!("CARGO_PKG_VERSION"),
         "passphrase_file": format!("{}/passphrase", files.dir.display()),
         "config": files.config.redacted(),
+        "master": master,
         "containers": containers,
         "stack": stack_state,
         "stack_revision": stack::STACK_REVISION,
@@ -277,6 +292,33 @@ async fn update_stack(State(state): State<AppState>) -> Result<Json<serde_json::
         "restarted": restarted,
         "status": status_view(&state).await,
     })))
+}
+
+async fn replace_master(state: AppState, pull_new_image: bool) -> Result<Response, ApiError> {
+    let _guard = state.operation.lock().await;
+    let config = state.files.read().await.config.clone();
+    if !config.allow_master_self_update {
+        return Err(ApiError::forbidden(
+            "master self-update is disabled in configuration",
+        ));
+    }
+    let image =
+        self_manage::trigger_self_replace(&state.docker, &state.socket, &config, pull_new_image)
+            .await
+            .map_err(ApiError::internal)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "restarting": true, "image": image })),
+    )
+        .into_response())
+}
+
+async fn restart_master(State(state): State<AppState>) -> Result<Response, ApiError> {
+    replace_master(state, false).await
+}
+
+async fn update_master(State(state): State<AppState>) -> Result<Response, ApiError> {
+    replace_master(state, true).await
 }
 
 async fn logs(

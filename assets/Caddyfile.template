@@ -42,6 +42,20 @@
 		reverse_proxy unix//var/run/app/shell.sock
 	}
 
+	# The web shell's `/admin/aio` panel proxies to the master container over the private
+	# Unix socket; keep it ahead of the `@api` catch-all below.
+	handle /api/admin/aio/* {
+		reverse_proxy unix//var/run/app/shell.sock
+	}
+
+	# The multiplexed Client Sync WebSocket lives on the API process; keep it ahead of
+	# `@feed` so `/api/v1/sync/*` does not swallow it.
+	handle /api/v1/sync/ws {
+		reverse_proxy unix//var/run/app/api.sock {
+			flush_interval -1
+		}
+	}
+
 	# The recommendation surface is its own process with its own socket: a slow model must
 	# not queue behind a request, and a restart of either must not restart the other.
 	#

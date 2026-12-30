@@ -41,7 +41,7 @@
 
   <section id="login" class="card hidden">
     <h2>Unlock</h2>
-    <p class="note">The passphrase is printed once on first boot and stored in the master state volume. Keep this interface private.</p>
+    <p id="login-note" class="note">The passphrase is printed once on first boot and stored in the master state volume. Keep this interface private.</p>
     <label for="passphrase">Passphrase</label>
     <input id="passphrase" type="password" autocomplete="current-password">
     <button id="unlock">Unlock</button>
@@ -105,6 +105,33 @@
     </div>
 
     <div class="card">
+      <h2>Master Container &amp; Volumes</h2>
+      <p id="master-summary" class="note"></p>
+      <label><input id="auto_create_volumes" type="checkbox"> Auto-create missing Docker volumes</label>
+      <label><input id="allow_master_self_update" type="checkbox"> Allow master self-restart and self-update</label>
+      <div class="row">
+        <div><label for="master_image">Master image</label><input id="master_image" placeholder="ghcr.io/nodus-social/nodus-aio"></div>
+        <div><label for="master_image_tag">Master image tag</label><input id="master_image_tag" placeholder="latest"></div>
+      </div>
+      <div class="row">
+        <div><label for="state_volume">State volume (/var/lib/nodus-aio)</label><input id="state_volume"></div>
+        <div><label for="sockets_volume">Sockets volume (/var/run/app)</label><input id="sockets_volume"></div>
+      </div>
+      <div class="row">
+        <div><label for="caddy_volume">Caddy config volume (/etc/caddy)</label><input id="caddy_volume"></div>
+        <div><label for="data_volume">Data volume (/var/lib/nodus)</label><input id="data_volume"></div>
+      </div>
+      <div class="row">
+        <div><label for="postgres_volume">Postgres volume (/var/lib/postgresql/data)</label><input id="postgres_volume"></div>
+        <div><label for="caddy_data_volume">Caddy data volume (/var/lib/nodus/caddy)</label><input id="caddy_data_volume"></div>
+      </div>
+      <button id="save-master" class="secondary">Save master settings</button>
+      <button id="restart-master" class="secondary">Restart Master</button>
+      <button id="update-master">Update Master Image</button>
+      <p id="master-note" class="note"></p>
+    </div>
+
+    <div class="card">
       <h2>Logs</h2>
       <div class="inline">
         <select id="log-role">
@@ -120,8 +147,13 @@
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
-const fields = ['domain','base_url','title','description','contact_email','tls_mode','http_port','https_port','image_tag','bootstrap_email','bootstrap_username'];
+const fields = [
+  'domain','base_url','title','description','contact_email','tls_mode','http_port','https_port','image_tag',
+  'bootstrap_email','bootstrap_username',
+  'master_image','master_image_tag','state_volume','sockets_volume','caddy_volume','data_volume','postgres_volume','caddy_data_volume'
+];
 let busy = false;
+let lastMaster = null;
 
 function showError(message) { $('error').textContent = message || ''; }
 function esc(value) {
@@ -143,7 +175,16 @@ function showLogin() { $('app').classList.add('hidden'); $('login').classList.re
 function showApp() { $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
 function setBusy(value) {
   busy = value;
-  for (const id of ['start','stop','update','save','refresh']) $(id).disabled = value;
+  for (const id of ['start','stop','update','save','save-master','refresh','restart-master','update-master']) {
+    const el = $(id);
+    if (el) el.disabled = value;
+  }
+  if (!value && lastMaster) syncMasterButtons(lastMaster);
+}
+function syncMasterButtons(master) {
+  const canSelfManage = !!(master && master.self_manage_available && master.allow_master_self_update);
+  $('restart-master').disabled = busy || !canSelfManage;
+  $('update-master').disabled = busy || !canSelfManage;
 }
 function fillConfig(config) {
   for (const key of fields) {
@@ -152,6 +193,8 @@ function fillConfig(config) {
     el.value = config[key] ?? '';
   }
   $('auth_secure_cookies').checked = !!config.auth_secure_cookies;
+  $('auto_create_volumes').checked = config.auto_create_volumes !== false;
+  $('allow_master_self_update').checked = config.allow_master_self_update !== false;
   $('bootstrap_password').placeholder = config.bootstrap_password_set ? '(unchanged)' : '';
 }
 function readConfig() {
@@ -160,12 +203,24 @@ function readConfig() {
   config.http_port = parseInt($('http_port').value, 10);
   config.https_port = parseInt($('https_port').value, 10);
   config.auth_secure_cookies = $('auth_secure_cookies').checked;
+  config.auto_create_volumes = $('auto_create_volumes').checked;
+  config.allow_master_self_update = $('allow_master_self_update').checked;
   config.bootstrap_password = $('bootstrap_password').value;
   return config;
 }
 function renderStatus(status) {
   showApp();
   fillConfig(status.config);
+  lastMaster = status.master || null;
+  if (lastMaster) {
+    const parts = [];
+    if (lastMaster.container_name) parts.push('Container: ' + lastMaster.container_name);
+    if (lastMaster.image) parts.push('image: ' + lastMaster.image);
+    parts.push('self-manage: ' + (lastMaster.self_manage_available ? 'available' : 'unavailable'));
+    if (!lastMaster.allow_master_self_update) parts.push('self-update disabled');
+    $('master-summary').textContent = parts.join(' · ');
+    syncMasterButtons(lastMaster);
+  }
   $('stack-summary').textContent =
     'Stack: ' + status.stack + ' · images: ' + status.config.backend_image + '-{api,media,feed,scan,prune,calc}:' + status.config.image_tag +
     ' · web: ' + status.config.web_image + ':' + status.config.image_tag +
@@ -211,6 +266,57 @@ async function act(path, body) {
   } finally { setBusy(false); }
 }
 
+async function waitForMaster() {
+  const note = $('master-note');
+  let sawDown = false;
+  const started = Date.now();
+  const timeoutMs = 120000;
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const response = await fetch('/api/health', { cache: 'no-store' });
+      if (response.ok && (sawDown || Date.now() - started > 15000)) {
+        $('login-note').textContent = 'Master container is back online. Please unlock again.';
+        note.textContent = '';
+        showLogin();
+        setBusy(false);
+        return;
+      }
+      if (!response.ok) sawDown = true;
+    } catch (_) {
+      sawDown = true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  note.textContent = 'Timed out waiting for the master container. Check Docker logs and refresh this page.';
+  setBusy(false);
+}
+async function replaceMaster(path, label) {
+  if (busy) return;
+  setBusy(true); showError('');
+  $('master-note').textContent = label + '…';
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify(readConfig()) });
+    await api(path, { method: 'POST', body: '{}' });
+    $('master-note').textContent = 'Master container is recreating… waiting for it to come back online…';
+    await waitForMaster();
+  } catch (error) {
+    $('master-note').textContent = '';
+    if (error.message !== 'locked') showError(error.message);
+    setBusy(false);
+  }
+}
+async function saveConfig(noteId) {
+  setBusy(true); showError('');
+  try {
+    const result = await api('/api/config', { method: 'POST', body: JSON.stringify(readConfig()) });
+    fillConfig(result.config);
+    $(noteId).textContent = 'Saved. Restart the stack or master to apply changes.';
+    await refresh();
+  } catch (error) { if (error.message !== 'locked') showError(error.message); }
+  finally { setBusy(false); }
+}
+
 $('unlock').onclick = async () => {
   try {
     await api('/api/unlock', { method: 'POST', body: JSON.stringify({ passphrase: $('passphrase').value }) });
@@ -218,16 +324,10 @@ $('unlock').onclick = async () => {
     await refresh();
   } catch (error) { showError(error.message); }
 };
-$('save').onclick = async () => {
-  setBusy(true); showError('');
-  try {
-    const result = await api('/api/config', { method: 'POST', body: JSON.stringify(readConfig()) });
-    fillConfig(result.config);
-    $('config-note').textContent = 'Saved. Restart the stack to apply changes.';
-    await refresh();
-  } catch (error) { if (error.message !== 'locked') showError(error.message); }
-  finally { setBusy(false); }
-};
+$('save').onclick = () => saveConfig('config-note');
+$('save-master').onclick = () => saveConfig('master-note');
+$('restart-master').onclick = () => replaceMaster('/api/master/restart', 'Scheduling master restart');
+$('update-master').onclick = () => replaceMaster('/api/master/update', 'Scheduling master image update');
 $('start').onclick = () => act('/api/stack/start', readConfig());
 $('stop').onclick = () => act('/api/stack/stop');
 $('update').onclick = () => act('/api/stack/update');

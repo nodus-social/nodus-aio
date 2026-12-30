@@ -18,11 +18,6 @@ use crate::config::{
 use crate::docker::{ContainerInfo, Docker, DockerError};
 
 pub const NETWORK: &str = "nodus-aio-net";
-pub const VOL_DATA: &str = "nodus-aio-data";
-pub const VOL_POSTGRES: &str = "nodus-aio-postgres";
-pub const VOL_SOCKETS: &str = "nodus-aio-sockets";
-pub const VOL_CADDY_CONFIG: &str = "nodus-aio-caddy";
-pub const VOL_CADDY_DATA: &str = "nodus-aio-caddy-data";
 
 pub const ROLES: [&str; 9] = [
     "postgres", "api", "media", "feed", "scan", "prune", "calc", "web", "caddy",
@@ -132,7 +127,10 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 "POSTGRES_DB=nodus".to_owned(),
                 format!("POSTGRES_PASSWORD={}", secrets.db_password),
             ],
-            vec![format!("{VOL_POSTGRES}:/var/lib/postgresql/data")],
+            vec![format!(
+                "{}:/var/lib/postgresql/data",
+                config.postgres_volume
+            )],
             None,
             Some(json!({
                 "Test": ["CMD-SHELL", "pg_isready -U nodus -d nodus"],
@@ -157,8 +155,8 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 e
             },
             vec![
-                format!("{VOL_DATA}:/var/lib/nodus"),
-                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+                format!("{}:/var/lib/nodus", config.data_volume),
+                format!("{}:{SOCKET_DIR}", config.sockets_volume),
             ],
             None,
             None,
@@ -177,8 +175,8 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 e
             },
             vec![
-                format!("{VOL_DATA}:/var/lib/nodus"),
-                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+                format!("{}:/var/lib/nodus", config.data_volume),
+                format!("{}:{SOCKET_DIR}", config.sockets_volume),
             ],
             None,
             None,
@@ -198,8 +196,8 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 e
             },
             vec![
-                format!("{VOL_DATA}:/var/lib/nodus"),
-                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+                format!("{}:/var/lib/nodus", config.data_volume),
+                format!("{}:{SOCKET_DIR}", config.sockets_volume),
             ],
             None,
             None,
@@ -217,8 +215,8 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 e
             },
             vec![
-                format!("{VOL_DATA}:/var/lib/nodus"),
-                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+                format!("{}:/var/lib/nodus", config.data_volume),
+                format!("{}:{SOCKET_DIR}", config.sockets_volume),
             ],
             None,
             None,
@@ -236,8 +234,8 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 e
             },
             vec![
-                format!("{VOL_DATA}:/var/lib/nodus"),
-                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+                format!("{}:/var/lib/nodus", config.data_volume),
+                format!("{}:{SOCKET_DIR}", config.sockets_volume),
             ],
             None,
             None,
@@ -256,8 +254,8 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 e
             },
             vec![
-                format!("{VOL_DATA}:/var/lib/nodus"),
-                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+                format!("{}:/var/lib/nodus", config.data_volume),
+                format!("{}:{SOCKET_DIR}", config.sockets_volume),
             ],
             None,
             None,
@@ -282,13 +280,14 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 ),
                 format!("NODUS_INSTANCE_HOST={}", config.domain),
                 format!("NODUS_LISTEN=unix:{SOCKET_DIR}/shell.sock"),
+                format!("NODUS_AIO_URL=unix:{SOCKET_DIR}/aio.sock"),
                 "NODUS_ASSET_DIR=/srv/nodus".to_owned(),
                 "NODUS_SESSIONS=/var/lib/nodus/sessions.json".to_owned(),
                 "RUST_LOG=info".to_owned(),
             ],
             vec![
-                format!("{VOL_DATA}:/var/lib/nodus"),
-                format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
+                format!("{}:/var/lib/nodus", config.data_volume),
+                format!("{}:{SOCKET_DIR}", config.sockets_volume),
             ],
             None,
             None,
@@ -312,9 +311,9 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 ],
                 Vec::new(),
                 vec![
-                    format!("{VOL_CADDY_CONFIG}:/etc/caddy:ro"),
-                    format!("{VOL_SOCKETS}:{SOCKET_DIR}"),
-                    format!("{VOL_CADDY_DATA}:/var/lib/nodus/caddy"),
+                    format!("{}:/etc/caddy:ro", config.caddy_volume),
+                    format!("{}:{SOCKET_DIR}", config.sockets_volume),
+                    format!("{}:/var/lib/nodus/caddy", config.caddy_data_volume),
                 ],
                 // The web image runs as uid 10001; Caddy needs to bind 80/443 in auto
                 // TLS mode (and the standard ports on the container network).
@@ -430,17 +429,20 @@ fn clear_stale_sockets() -> Result<(), String> {
     Ok(())
 }
 
-/// Ensures the network and every named volume the stack uses exist.
-pub async fn ensure_prerequisites(docker: &Docker) -> Result<(), DockerError> {
+/// Ensures the network and (when `config.auto_create_volumes` is enabled) every named
+/// volume the stack uses exist.
+pub async fn ensure_prerequisites(docker: &Docker, config: &Config) -> Result<(), DockerError> {
     docker.ensure_network(NETWORK).await?;
-    for volume in [
-        VOL_DATA,
-        VOL_POSTGRES,
-        VOL_SOCKETS,
-        VOL_CADDY_CONFIG,
-        VOL_CADDY_DATA,
-    ] {
-        docker.ensure_volume(volume).await?;
+    if config.auto_create_volumes {
+        for volume in [
+            config.data_volume.as_str(),
+            config.postgres_volume.as_str(),
+            config.sockets_volume.as_str(),
+            config.caddy_volume.as_str(),
+            config.caddy_data_volume.as_str(),
+        ] {
+            docker.ensure_volume(volume).await?;
+        }
     }
     Ok(())
 }
@@ -495,7 +497,7 @@ async fn wait_for_postgres(docker: &Docker) -> Result<(), String> {
 pub async fn start(docker: &Docker, config: &Config, secrets: &StateFiles) -> Result<(), String> {
     config.validate()?;
     write_caddyfile(config)?;
-    ensure_prerequisites(docker)
+    ensure_prerequisites(docker, config)
         .await
         .map_err(|e| e.to_string())?;
     ensure_images(docker, config, false)
@@ -555,7 +557,7 @@ pub async fn update(
     secrets: &StateFiles,
 ) -> Result<bool, String> {
     config.validate()?;
-    ensure_prerequisites(docker)
+    ensure_prerequisites(docker, config)
         .await
         .map_err(|e| e.to_string())?;
     ensure_images(docker, config, true)
@@ -730,6 +732,45 @@ mod tests {
         assert_eq!(
             caddy["HostConfig"]["PortBindings"]["443/tcp"][0]["HostPort"],
             "443"
+        );
+    }
+
+    #[test]
+    fn web_spec_points_to_private_aio_socket_and_uses_custom_volumes() {
+        let config = Config {
+            data_volume: "custom-data".into(),
+            postgres_volume: "custom-pg".into(),
+            sockets_volume: "custom-socks".into(),
+            caddy_volume: "custom-caddy".into(),
+            caddy_data_volume: "custom-caddy-data".into(),
+            ..Config::default()
+        };
+        let secrets = state();
+
+        let web = container_spec("web", &config, &secrets);
+        assert!(web["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "NODUS_AIO_URL=unix:/var/run/app/aio.sock"));
+        let web_binds = web["HostConfig"]["Binds"].as_array().unwrap();
+        assert!(web_binds.iter().any(|v| v == "custom-data:/var/lib/nodus"));
+        assert!(web_binds.iter().any(|v| v == "custom-socks:/var/run/app"));
+
+        let pg = container_spec("postgres", &config, &secrets);
+        assert_eq!(
+            pg["HostConfig"]["Binds"],
+            json!(["custom-pg:/var/lib/postgresql/data"])
+        );
+
+        let caddy = container_spec("caddy", &config, &secrets);
+        assert_eq!(
+            caddy["HostConfig"]["Binds"],
+            json!([
+                "custom-caddy:/etc/caddy:ro",
+                "custom-socks:/var/run/app",
+                "custom-caddy-data:/var/lib/nodus/caddy"
+            ])
         );
     }
 }

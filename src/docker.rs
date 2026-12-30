@@ -213,7 +213,20 @@ impl Docker {
     }
 
     pub async fn remove_container(&self, name: &str) -> Result<(), DockerError> {
-        let path = format!("/containers/{name}?force=true&v=true");
+        self.remove_container_inner(name, true).await
+    }
+
+    pub async fn remove_container_preserve_volumes(&self, name: &str) -> Result<(), DockerError> {
+        self.remove_container_inner(name, false).await
+    }
+
+    async fn remove_container_inner(
+        &self,
+        name: &str,
+        remove_volumes: bool,
+    ) -> Result<(), DockerError> {
+        let v = if remove_volumes { "true" } else { "false" };
+        let path = format!("/containers/{}?force=true&v={v}", path_encode(name));
         let (status, text) = self
             .request(reqwest::Method::DELETE, &path, None, None)
             .await?;
@@ -266,11 +279,11 @@ impl Docker {
         }
     }
 
-    pub async fn inspect_container(
+    pub async fn inspect_container_raw(
         &self,
-        name: &str,
-    ) -> Result<Option<ContainerInfo>, DockerError> {
-        let path = format!("/containers/{name}/json");
+        id_or_name: &str,
+    ) -> Result<Option<Value>, DockerError> {
+        let path = format!("/containers/{}/json", path_encode(id_or_name));
         let (status, text) = self
             .request(reqwest::Method::GET, &path, None, None)
             .await?;
@@ -282,6 +295,16 @@ impl Docker {
         }
         let value: Value =
             serde_json::from_str(&text).map_err(|e| err(status, format!("decode inspect: {e}")))?;
+        Ok(Some(value))
+    }
+
+    pub async fn inspect_container(
+        &self,
+        name: &str,
+    ) -> Result<Option<ContainerInfo>, DockerError> {
+        let Some(value) = self.inspect_container_raw(name).await? else {
+            return Ok(None);
+        };
         let role = value
             .pointer("/Config/Labels/nodus.aio.role")
             .and_then(Value::as_str)

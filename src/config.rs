@@ -20,6 +20,15 @@ pub const STATE_DIR: &str = "/var/lib/nodus-aio";
 pub const CADDY_CONFIG_DIR: &str = "/etc/caddy";
 pub const SOCKET_DIR: &str = "/var/run/app";
 
+pub const DEFAULT_MASTER_IMAGE: &str = "ghcr.io/nodus-social/nodus-aio";
+pub const DEFAULT_MASTER_IMAGE_TAG: &str = "latest";
+pub const DEFAULT_STATE_VOLUME: &str = "nodus-aio-state";
+pub const DEFAULT_SOCKETS_VOLUME: &str = "nodus-aio-sockets";
+pub const DEFAULT_CADDY_VOLUME: &str = "nodus-aio-caddy";
+pub const DEFAULT_DATA_VOLUME: &str = "nodus-aio-data";
+pub const DEFAULT_POSTGRES_VOLUME: &str = "nodus-aio-postgres";
+pub const DEFAULT_CADDY_DATA_VOLUME: &str = "nodus-aio-caddy-data";
+
 /// How the public ingress terminates TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +66,16 @@ pub struct Config {
     pub backend_image: String,
     pub web_image: String,
     pub postgres_image: String,
+    pub master_image: String,
+    pub master_image_tag: String,
+    pub auto_create_volumes: bool,
+    pub allow_master_self_update: bool,
+    pub state_volume: String,
+    pub sockets_volume: String,
+    pub caddy_volume: String,
+    pub data_volume: String,
+    pub postgres_volume: String,
+    pub caddy_data_volume: String,
 }
 
 impl Default for Config {
@@ -78,8 +97,38 @@ impl Default for Config {
             backend_image: "ghcr.io/nodus-social/nodus-backend".to_owned(),
             web_image: "ghcr.io/nodus-social/nodus-web".to_owned(),
             postgres_image: "postgres:15-bookworm".to_owned(),
+            master_image: DEFAULT_MASTER_IMAGE.to_owned(),
+            master_image_tag: DEFAULT_MASTER_IMAGE_TAG.to_owned(),
+            auto_create_volumes: true,
+            allow_master_self_update: true,
+            state_volume: DEFAULT_STATE_VOLUME.to_owned(),
+            sockets_volume: DEFAULT_SOCKETS_VOLUME.to_owned(),
+            caddy_volume: DEFAULT_CADDY_VOLUME.to_owned(),
+            data_volume: DEFAULT_DATA_VOLUME.to_owned(),
+            postgres_volume: DEFAULT_POSTGRES_VOLUME.to_owned(),
+            caddy_data_volume: DEFAULT_CADDY_DATA_VOLUME.to_owned(),
         }
     }
+}
+
+/// Validates a Docker/Podman named volume identifier.
+pub fn validate_volume_name(field: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(format!("{field} must be between 1 and 128 characters"));
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(format!("{field} must not be empty"));
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!("{field} must start with an ASCII letter or digit"));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-') {
+        return Err(format!(
+            "{field} may only contain ASCII letters, digits, '_', '.', or '-'"
+        ));
+    }
+    Ok(())
 }
 
 impl Config {
@@ -145,10 +194,22 @@ impl Config {
             ("backend_image", &self.backend_image),
             ("web_image", &self.web_image),
             ("postgres_image", &self.postgres_image),
+            ("master_image", &self.master_image),
+            ("master_image_tag", &self.master_image_tag),
         ] {
             if repo.trim().is_empty() || repo.contains(char::is_whitespace) {
                 return Err(format!("{name} must be a non-empty image reference"));
             }
+        }
+        for (name, volume) in [
+            ("state_volume", &self.state_volume),
+            ("sockets_volume", &self.sockets_volume),
+            ("caddy_volume", &self.caddy_volume),
+            ("data_volume", &self.data_volume),
+            ("postgres_volume", &self.postgres_volume),
+            ("caddy_data_volume", &self.caddy_data_volume),
+        ] {
+            validate_volume_name(name, volume)?;
         }
         if self.http_port == 0 || self.https_port == 0 {
             return Err("ports must be between 1 and 65535".into());
@@ -171,6 +232,10 @@ impl Config {
         format!("{}:{}", self.web_image, self.image_tag)
     }
 
+    pub fn master_image_ref(&self) -> String {
+        format!("{}:{}", self.master_image, self.master_image_tag)
+    }
+
     /// Copy of the config with secrets removed, for API responses.
     pub fn redacted(&self) -> ConfigView {
         ConfigView {
@@ -190,6 +255,16 @@ impl Config {
             backend_image: self.backend_image.clone(),
             web_image: self.web_image.clone(),
             postgres_image: self.postgres_image.clone(),
+            master_image: self.master_image.clone(),
+            master_image_tag: self.master_image_tag.clone(),
+            auto_create_volumes: self.auto_create_volumes,
+            allow_master_self_update: self.allow_master_self_update,
+            state_volume: self.state_volume.clone(),
+            sockets_volume: self.sockets_volume.clone(),
+            caddy_volume: self.caddy_volume.clone(),
+            data_volume: self.data_volume.clone(),
+            postgres_volume: self.postgres_volume.clone(),
+            caddy_data_volume: self.caddy_data_volume.clone(),
         }
     }
 }
@@ -213,6 +288,16 @@ pub struct ConfigView {
     pub backend_image: String,
     pub web_image: String,
     pub postgres_image: String,
+    pub master_image: String,
+    pub master_image_tag: String,
+    pub auto_create_volumes: bool,
+    pub allow_master_self_update: bool,
+    pub state_volume: String,
+    pub sockets_volume: String,
+    pub caddy_volume: String,
+    pub data_volume: String,
+    pub postgres_volume: String,
+    pub caddy_data_volume: String,
 }
 
 /// Editable config payload from the wizard/API.
@@ -236,6 +321,16 @@ pub struct ConfigUpdate {
     pub backend_image: String,
     pub web_image: String,
     pub postgres_image: String,
+    pub master_image: String,
+    pub master_image_tag: String,
+    pub auto_create_volumes: bool,
+    pub allow_master_self_update: bool,
+    pub state_volume: String,
+    pub sockets_volume: String,
+    pub caddy_volume: String,
+    pub data_volume: String,
+    pub postgres_volume: String,
+    pub caddy_data_volume: String,
 }
 
 impl Default for ConfigUpdate {
@@ -258,6 +353,16 @@ impl Default for ConfigUpdate {
             backend_image: c.backend_image,
             web_image: c.web_image,
             postgres_image: c.postgres_image,
+            master_image: c.master_image,
+            master_image_tag: c.master_image_tag,
+            auto_create_volumes: c.auto_create_volumes,
+            allow_master_self_update: c.allow_master_self_update,
+            state_volume: c.state_volume,
+            sockets_volume: c.sockets_volume,
+            caddy_volume: c.caddy_volume,
+            data_volume: c.data_volume,
+            postgres_volume: c.postgres_volume,
+            caddy_data_volume: c.caddy_data_volume,
         }
     }
 }
@@ -290,6 +395,16 @@ impl ConfigUpdate {
             backend_image: self.backend_image,
             web_image: self.web_image,
             postgres_image: self.postgres_image,
+            master_image: self.master_image,
+            master_image_tag: self.master_image_tag,
+            auto_create_volumes: self.auto_create_volumes,
+            allow_master_self_update: self.allow_master_self_update,
+            state_volume: self.state_volume,
+            sockets_volume: self.sockets_volume,
+            caddy_volume: self.caddy_volume,
+            data_volume: self.data_volume,
+            postgres_volume: self.postgres_volume,
+            caddy_data_volume: self.caddy_data_volume,
         }
     }
 }
@@ -587,5 +702,52 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(caddy_internal_ports(&auto), (80, Some(443)));
+    }
+
+    #[test]
+    fn legacy_config_json_defaults_new_master_and_volume_fields() {
+        let raw = r#"{"domain":"nodus.example","base_url":"https://nodus.example"}"#;
+        let config: Config = serde_json::from_str(raw).unwrap();
+        assert_eq!(config.domain, "nodus.example");
+        assert_eq!(config.master_image, DEFAULT_MASTER_IMAGE);
+        assert_eq!(config.master_image_tag, DEFAULT_MASTER_IMAGE_TAG);
+        assert_eq!(
+            config.master_image_ref(),
+            "ghcr.io/nodus-social/nodus-aio:latest"
+        );
+        assert!(config.auto_create_volumes);
+        assert!(config.allow_master_self_update);
+        assert_eq!(config.state_volume, DEFAULT_STATE_VOLUME);
+        assert_eq!(config.sockets_volume, DEFAULT_SOCKETS_VOLUME);
+        assert_eq!(config.caddy_volume, DEFAULT_CADDY_VOLUME);
+        assert_eq!(config.data_volume, DEFAULT_DATA_VOLUME);
+        assert_eq!(config.postgres_volume, DEFAULT_POSTGRES_VOLUME);
+        assert_eq!(config.caddy_data_volume, DEFAULT_CADDY_DATA_VOLUME);
+    }
+
+    #[test]
+    fn volume_and_master_image_validation_enforces_rules() {
+        assert!(validate_volume_name("v", "nodus-aio_1.data").is_ok());
+        assert!(validate_volume_name("v", "").is_err());
+        assert!(validate_volume_name("v", "-leading-dash").is_err());
+        assert!(validate_volume_name("v", ".leading-dot").is_err());
+        assert!(validate_volume_name("v", "_leading-underscore").is_err());
+        assert!(validate_volume_name("v", "bad/slash").is_err());
+        assert!(validate_volume_name("v", "bad:colon").is_err());
+        assert!(validate_volume_name("v", "bad space").is_err());
+        assert!(validate_volume_name("v", &"a".repeat(129)).is_err());
+        assert!(validate_volume_name("v", &"a".repeat(128)).is_ok());
+
+        let bad_image = Config {
+            master_image: "ghcr.io/nodus-social/nodus aio".into(),
+            ..Config::default()
+        };
+        assert!(bad_image.validate().is_err());
+
+        let bad_tag = Config {
+            master_image_tag: " ".into(),
+            ..Config::default()
+        };
+        assert!(bad_tag.validate().is_err());
     }
 }
