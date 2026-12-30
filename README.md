@@ -11,21 +11,18 @@ from their own repositories; this repo only orchestrates their published images.
 
 ## Quick start
 
-The master needs the Docker socket and three named volumes: state, the shared Unix-socket
-directory, and the generated Caddy configuration. Create the volumes once (Docker would
-also auto-create them, but explicit creation makes the ownership model clear):
+Only the container engine socket needs to be mounted. On first boot, the master
+automatically creates the `nodus-aio-state`, `nodus-aio-sockets`, and `nodus-aio-caddy`
+named volumes and spawns an ephemeral `nodus-aio-updater` container to self-replace with
+them attached (set `NODUS_AIO_AUTO_BOOTSTRAP=false` if you pre-mount custom volumes):
 
 ```sh
-docker volume create nodus-aio-state nodus-aio-sockets nodus-aio-caddy
-
 docker run -d --name nodus-aio-master --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -v nodus-aio-state:/var/lib/nodus-aio \
-  -v nodus-aio-sockets:/var/run/app \
-  -v nodus-aio-caddy:/etc/caddy \
   ghcr.io/nodus-social/nodus-aio:latest
 
+# Wait a few seconds for first-boot volume bootstrap to finish, then read the passphrase:
 docker logs nodus-aio-master | grep passphrase
 ```
 
@@ -80,8 +77,9 @@ stack, never on a master restart.
 | `nodus-aio-postgres` | postgres `/var/lib/postgresql/data` | database cluster |
 | `nodus-aio-caddy-data` | caddy `/var/lib/nodus/caddy` | certificates and Caddy state |
 
-The first three are created by the `docker run` command above and must be mounted into the
-master; the rest are created/managed by the master through the Docker API.
+All six named volumes are created and managed automatically by the master through the
+Docker API (the first three on initial self-bootstrap, and the remaining three when
+starting managed roles).
 
 ## Configuration
 
