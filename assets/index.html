@@ -25,8 +25,17 @@
   table { width: 100%; border-collapse: collapse; font-size: .85rem; }
   th, td { text-align: left; padding: .4rem; border-bottom: 1px solid #2c3a47; }
   .badge { display: inline-block; padding: .1rem .45rem; border-radius: 999px; font-size: .75rem; background: #30363d; }
-  .running .badge, .badge.running { background: #1f6f43; }
-  .exited .badge, .badge.exited { background: #7a2d2d; }
+  .running .badge, .badge.running, .badge.ok { background: #1f6f43; }
+  .exited .badge, .badge.exited, .badge.error { background: #7a2d2d; }
+  .badge.warning { background: #7c5b14; color: #ffe3a3; }
+  .badge.managed { background: #1d4ed8; }
+  .badge.unmanaged { background: #5b3fa3; }
+  .service-row { display: grid; grid-template-columns: 110px 150px 1fr; gap: .6rem; align-items: center; padding: .45rem 0; border-bottom: 1px solid #22303c; }
+  .service-row select, .service-row input { margin: 0; }
+  .service-pg { margin: .5rem 0 .8rem 0; padding: .75rem; border: 1px solid #2c3a47; border-radius: 8px; background: #121a22; }
+  .preflight-box { margin-top: .75rem; padding: .75rem; border-radius: 8px; border: 1px solid #2c3a47; background: #10171f; font-size: .85rem; }
+  .preflight-box.failed { border-color: #b62324; }
+  .preflight-box.passed { border-color: #1f6f43; }
   pre { background: #0b1015; padding: .75rem; border-radius: 8px; overflow: auto; max-height: 360px; font-size: .78rem; }
   #error { color: #ff7b72; margin-top: .7rem; white-space: pre-wrap; }
   .inline { display: flex; gap: .5rem; align-items: center; }
@@ -105,6 +114,41 @@
     </div>
 
     <div class="card">
+      <h2>Services (Managed vs. Unmanaged)</h2>
+      <p class="note">Choose which roles AIO runs as sibling containers and which point to external services. AIO blocks starting an incomplete deployment and probes external endpoints to verify their type and status before recreating any container.</p>
+      <div id="services-editor"></div>
+      <div id="external-postgres-fields" class="service-pg hidden">
+        <h2>External PostgreSQL</h2>
+        <div class="row">
+          <div><label for="pg_host">Host / IP</label><input id="pg_host" placeholder="10.0.1.8 or db.example.com"></div>
+          <div><label for="pg_port">Port</label><input id="pg_port" type="number" min="1" max="65535" value="5432"></div>
+        </div>
+        <div class="row">
+          <div><label for="pg_database">Database</label><input id="pg_database" placeholder="nodus"></div>
+          <div><label for="pg_username">Username</label><input id="pg_username" placeholder="nodus"></div>
+        </div>
+        <div class="row">
+          <div><label for="pg_password">Password (leave blank to keep stored)</label><input id="pg_password" type="password" autocomplete="new-password"></div>
+          <div>
+            <label for="pg_ssl_mode">SSL Mode</label>
+            <select id="pg_ssl_mode">
+              <option value="disable">disable</option>
+              <option value="allow">allow</option>
+              <option value="prefer">prefer</option>
+              <option value="require">require</option>
+              <option value="verify-ca">verify-ca</option>
+              <option value="verify-full">verify-full</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <button id="check-preflight" class="secondary">Check deployment &amp; external services</button>
+      <button id="save-services" class="secondary">Save services</button>
+      <p id="services-note" class="note"></p>
+      <div id="preflight-results" class="hidden"></div>
+    </div>
+
+    <div class="card">
       <h2>Master Container &amp; Volumes</h2>
       <p id="master-summary" class="note"></p>
       <label><input id="auto_create_volumes" type="checkbox"> Auto-create missing Docker volumes</label>
@@ -152,8 +196,53 @@ const fields = [
   'bootstrap_email','bootstrap_username',
   'master_image','master_image_tag','state_volume','sockets_volume','caddy_volume','data_volume','postgres_volume','caddy_data_volume'
 ];
+const ALL_ROLES = ['postgres','api','media','feed','scan','prune','calc','web','caddy'];
+const REQUIRED_URL_ROLES = new Set(['api','media','feed','web']);
+const ROLE_PLACEHOLDERS = {
+  api: '10.0.1.18:3001 or http://10.0.1.18:3001',
+  media: '10.0.1.18:3003 or http://10.0.1.18:3003',
+  feed: '10.0.1.18:3002 or http://10.0.1.18:3002',
+  web: '10.0.1.18:3000 or http://10.0.1.18:3000',
+  scan: 'Optional telemetry host:port (e.g. 10.0.1.18:9091)',
+  prune: 'Optional telemetry host:port (e.g. 10.0.1.18:9092)',
+  calc: 'Optional telemetry host:port (e.g. 10.0.1.18:9093)',
+  caddy: 'Optional ingress URL or host:port (e.g. https://nodus.example)'
+};
 let busy = false;
 let lastMaster = null;
+
+function buildServicesEditor() {
+  const host = $('services-editor');
+  if (!host || host.dataset.built) return;
+  host.dataset.built = '1';
+  host.innerHTML = ALL_ROLES.map((role) => {
+    const urlInput = role === 'postgres'
+      ? '<span class="note">Configure host, credentials, and SSL below when unmanaged.</span>'
+      : '<input id="svc-url-' + role + '" placeholder="' + esc(ROLE_PLACEHOLDERS[role] || '') + '" class="hidden">';
+    return '<div class="service-row">' +
+      '<strong>' + esc(role) + (REQUIRED_URL_ROLES.has(role) ? '' : '') + '</strong>' +
+      '<select id="svc-mode-' + role + '">' +
+        '<option value="managed">Managed by AIO</option>' +
+        '<option value="unmanaged">External / Unmanaged</option>' +
+      '</select>' +
+      '<div>' + urlInput + '</div>' +
+    '</div>';
+  }).join('');
+  for (const role of ALL_ROLES) {
+    $('svc-mode-' + role).onchange = syncServiceVisibility;
+  }
+}
+function syncServiceVisibility() {
+  for (const role of ALL_ROLES) {
+    const unmanaged = $('svc-mode-' + role).value === 'unmanaged';
+    if (role === 'postgres') {
+      $('external-postgres-fields').classList.toggle('hidden', !unmanaged);
+    } else {
+      const input = $('svc-url-' + role);
+      if (input) input.classList.toggle('hidden', !unmanaged);
+    }
+  }
+}
 
 function showError(message) { $('error').textContent = message || ''; }
 function esc(value) {
@@ -168,14 +257,17 @@ async function api(path, options = {}) {
   let body = null;
   try { body = await response.json(); } catch (_) {}
   if (response.status === 401 && path !== '/api/unlock') { showLogin(); throw new Error('locked'); }
-  if (!response.ok) throw new Error((body && body.error) || ('HTTP ' + response.status));
+  if (!response.ok) {
+    if (body && body.preflight) renderPreflight(body.preflight);
+    throw new Error((body && body.error) || ('HTTP ' + response.status));
+  }
   return body;
 }
 function showLogin() { $('app').classList.add('hidden'); $('login').classList.remove('hidden'); }
 function showApp() { $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
 function setBusy(value) {
   busy = value;
-  for (const id of ['start','stop','update','save','save-master','refresh','restart-master','update-master']) {
+  for (const id of ['start','stop','update','save','save-services','check-preflight','save-master','refresh','restart-master','update-master']) {
     const el = $(id);
     if (el) el.disabled = value;
   }
@@ -187,6 +279,7 @@ function syncMasterButtons(master) {
   $('update-master').disabled = busy || !canSelfManage;
 }
 function fillConfig(config) {
+  buildServicesEditor();
   for (const key of fields) {
     const el = $(key);
     if (!el) continue;
@@ -196,8 +289,26 @@ function fillConfig(config) {
   $('auto_create_volumes').checked = config.auto_create_volumes !== false;
   $('allow_master_self_update').checked = config.allow_master_self_update !== false;
   $('bootstrap_password').placeholder = config.bootstrap_password_set ? '(unchanged)' : '';
+  const services = config.services || {};
+  for (const role of ALL_ROLES) {
+    const svc = services[role] || { managed: true, external_url: '' };
+    $('svc-mode-' + role).value = svc.managed === false ? 'unmanaged' : 'managed';
+    if (role !== 'postgres') {
+      $('svc-url-' + role).value = svc.external_url || '';
+    }
+  }
+  const pg = config.external_postgres || {};
+  $('pg_host').value = pg.host || '';
+  $('pg_port').value = pg.port || 5432;
+  $('pg_database').value = pg.database || 'nodus';
+  $('pg_username').value = pg.username || 'nodus';
+  $('pg_password').value = '';
+  $('pg_password').placeholder = pg.password_set ? '(unchanged)' : '';
+  $('pg_ssl_mode').value = pg.ssl_mode || 'prefer';
+  syncServiceVisibility();
 }
 function readConfig() {
+  buildServicesEditor();
   const config = {};
   for (const key of fields) config[key] = $(key).value.trim();
   config.http_port = parseInt($('http_port').value, 10);
@@ -206,7 +317,41 @@ function readConfig() {
   config.auto_create_volumes = $('auto_create_volumes').checked;
   config.allow_master_self_update = $('allow_master_self_update').checked;
   config.bootstrap_password = $('bootstrap_password').value;
+  config.services = {};
+  for (const role of ALL_ROLES) {
+    config.services[role] = {
+      managed: $('svc-mode-' + role).value !== 'unmanaged',
+      external_url: role === 'postgres' ? '' : $('svc-url-' + role).value.trim()
+    };
+  }
+  config.external_postgres = {
+    host: $('pg_host').value.trim(),
+    port: parseInt($('pg_port').value, 10) || 0,
+    database: $('pg_database').value.trim(),
+    username: $('pg_username').value.trim(),
+    password: $('pg_password').value,
+    ssl_mode: $('pg_ssl_mode').value
+  };
   return config;
+}
+function renderPreflight(report) {
+  const box = $('preflight-results');
+  if (!report) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+  box.className = 'preflight-box ' + (report.ready ? 'passed' : 'failed');
+  const summary = report.ready
+    ? '<strong>Preflight passed.</strong> All managed and external checks are ready to start.'
+    : '<strong>Preflight blocked start.</strong> Resolve the errors below before starting the stack.';
+  const blocking = (report.blocking_errors || []).length
+    ? '<div class="warning">' + report.blocking_errors.map(esc).join('<br>') + '</div>'
+    : '';
+  const rows = (report.checks || []).map((c) => {
+    const badgeClass = c.status === 'ok' ? 'ok' : (c.status === 'warning' ? 'warning' : (c.status === 'error' ? 'error' : 'managed'));
+    const label = c.status === 'ok' && c.detected_type ? ('Verified: ' + c.detected_type) : c.status;
+    const latency = c.latency_ms != null ? (' (' + c.latency_ms + ' ms)') : '';
+    return '<tr><td>' + esc(c.role) + '</td><td><span class="badge ' + esc(c.mode) + '">' + esc(c.mode) + '</span></td><td>' + esc(c.target || '—') + '</td><td><span class="badge ' + badgeClass + '">' + esc(label) + '</span>' + esc(latency) + '</td><td>' + esc(c.detail) + '</td></tr>';
+  }).join('');
+  box.innerHTML = summary + blocking +
+    (rows ? '<table><thead><tr><th>Role</th><th>Mode</th><th>Target</th><th>Status</th><th>Detail</th></tr></thead><tbody>' + rows + '</tbody></table>' : '');
 }
 function renderStatus(status) {
   showApp();
@@ -233,13 +378,23 @@ function renderStatus(status) {
     warning.textContent = '';
     warning.classList.add('hidden');
   }
-  const rows = (status.containers || []).map((c) => {
+  const byRole = {};
+  for (const c of (status.containers || [])) byRole[c.role] = c;
+  const rows = (status.services || []).map((svc) => {
+    const c = byRole[svc.role];
+    const modeBadge = '<span class="badge ' + esc(svc.mode) + '">' + esc(svc.mode) + '</span>';
+    if (!svc.managed) {
+      return '<tr><td>' + esc(svc.role) + '</td><td>' + esc(svc.target || 'external (unconfigured)') + '</td><td>' + modeBadge + '</td><td>external</td></tr>';
+    }
+    if (!c) {
+      return '<tr><td>' + esc(svc.role) + '</td><td>nodus-aio-' + esc(svc.role) + '</td><td>' + modeBadge + ' <span class="badge">absent</span></td><td>—</td></tr>';
+    }
     const stateClass = c.state === 'running' ? 'running' : 'exited';
     const health = c.health ? ' <span class="badge">' + esc(c.health) + '</span>' : '';
-    return '<tr><td>' + esc(c.role) + '</td><td>' + esc(c.name) + '</td><td class="' + stateClass + '"><span class="badge">' + esc(c.state) + '</span>' + health + '</td><td>' + esc(c.image) + '</td></tr>';
+    return '<tr><td>' + esc(svc.role) + '</td><td>' + esc(c.name) + '</td><td class="' + stateClass + '">' + modeBadge + ' <span class="badge">' + esc(c.state) + '</span>' + health + '</td><td>' + esc(c.image) + '</td></tr>';
   }).join('');
   $('containers').innerHTML = rows
-    ? '<table><thead><tr><th>Role</th><th>Container</th><th>State</th><th>Image</th></tr></thead><tbody>' + rows + '</tbody></table>'
+    ? '<table><thead><tr><th>Role</th><th>Container / Target</th><th>State</th><th>Image</th></tr></thead><tbody>' + rows + '</tbody></table>'
     : '<p class="note">No Nodus containers have been created yet.</p>';
 }
 async function refresh() {
@@ -325,6 +480,22 @@ $('unlock').onclick = async () => {
   } catch (error) { showError(error.message); }
 };
 $('save').onclick = () => saveConfig('config-note');
+$('save-services').onclick = () => saveConfig('services-note');
+$('check-preflight').onclick = async () => {
+  if (busy) return;
+  setBusy(true); showError('');
+  $('services-note').textContent = 'Checking deployment completeness and probing external services…';
+  try {
+    const report = await api('/api/preflight', { method: 'POST', body: JSON.stringify(readConfig()) });
+    renderPreflight(report);
+    $('services-note').textContent = report.ready
+      ? 'All checks passed.'
+      : 'Preflight found blocking issues.';
+  } catch (error) {
+    $('services-note').textContent = '';
+    if (error.message !== 'locked') showError(error.message);
+  } finally { setBusy(false); }
+};
 $('save-master').onclick = () => saveConfig('master-note');
 $('restart-master').onclick = () => replaceMaster('/api/master/restart', 'Scheduling master restart');
 $('update-master').onclick = () => replaceMaster('/api/master/update', 'Scheduling master image update');

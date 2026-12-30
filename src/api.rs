@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -21,8 +22,9 @@ use uuid::Uuid;
 
 use crate::config::{ConfigUpdate, StateFiles};
 use crate::docker::Docker;
+use crate::preflight;
 use crate::self_manage;
-use crate::stack;
+use crate::stack::{self, StackError};
 
 const COOKIE_NAME: &str = "nodus_aio_session";
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -74,6 +76,27 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    fn from_stack(error: StackError) -> Response {
+        match error {
+            StackError::Preflight(report) => {
+                let message = if report.blocking_errors.is_empty() {
+                    "deployment preflight checks failed".to_owned()
+                } else {
+                    format!(
+                        "deployment preflight failed: {}",
+                        report.blocking_errors.join("; ")
+                    )
+                };
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": message, "preflight": report })),
+                )
+                    .into_response()
+            }
+            StackError::Other(msg) => ApiError::internal(msg).into_response(),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -86,6 +109,7 @@ pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/status", get(status))
         .route("/config", post(save_config))
+        .route("/preflight", post(run_preflight))
         .route("/stack/start", post(start_stack))
         .route("/stack/stop", post(stop_stack))
         .route("/stack/update", post(update_stack))
@@ -224,11 +248,45 @@ async fn status_view(state: &AppState) -> serde_json::Value {
         "absent"
     };
     let master = self_manage::master_status(&state.docker, &files.config).await;
+    let services: Vec<serde_json::Value> = files
+        .config
+        .services
+        .all_roles()
+        .into_iter()
+        .map(|(role, svc)| {
+            let mode = if svc.managed { "managed" } else { "unmanaged" };
+            let target = if svc.managed {
+                None
+            } else if role == "postgres" {
+                let host = files.config.external_postgres.host.trim();
+                if host.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "{}:{}",
+                        crate::config::format_host_for_url(host),
+                        files.config.external_postgres.port
+                    ))
+                }
+            } else if svc.external_url.trim().is_empty() {
+                None
+            } else {
+                Some(svc.external_url.trim().to_owned())
+            };
+            json!({
+                "role": role,
+                "managed": svc.managed,
+                "mode": mode,
+                "target": target,
+            })
+        })
+        .collect();
     json!({
         "locked": false,
         "version": env!("CARGO_PKG_VERSION"),
         "passphrase_file": format!("{}/passphrase", files.dir.display()),
         "config": files.config.redacted(),
+        "services": services,
         "master": master,
         "containers": containers,
         "stack": stack_state,
@@ -260,15 +318,36 @@ async fn save_config(
     Ok(Json(json!({ "ok": true, "config": view })))
 }
 
-async fn start_stack(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn run_preflight(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let previous = state.files.read().await.config.clone();
+    let trimmed = body
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect::<Vec<_>>();
+    let candidate = if trimmed.is_empty() || trimmed == b"{}" {
+        previous
+    } else {
+        let update: ConfigUpdate = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("invalid config payload: {e}")))?;
+        update.apply(&previous)
+    };
+    let report = preflight::run(&candidate).await;
+    Ok(Json(
+        serde_json::to_value(report).map_err(|e| ApiError::internal(e.to_string()))?,
+    ))
+}
+
+async fn start_stack(State(state): State<AppState>) -> Response {
     let _guard = state.operation.lock().await;
     let files = state.files.read().await.clone();
-    stack::start(&state.docker, &files.config, &files)
-        .await
-        .map_err(ApiError::internal)?;
-    Ok(Json(
-        json!({ "ok": true, "status": status_view(&state).await }),
-    ))
+    if let Err(error) = stack::start(&state.docker, &files.config, &files).await {
+        return ApiError::from_stack(error);
+    }
+    Json(json!({ "ok": true, "status": status_view(&state).await })).into_response()
 }
 
 async fn stop_stack(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -281,17 +360,19 @@ async fn stop_stack(State(state): State<AppState>) -> Result<Json<serde_json::Va
     ))
 }
 
-async fn update_stack(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn update_stack(State(state): State<AppState>) -> Response {
     let _guard = state.operation.lock().await;
     let files = state.files.read().await.clone();
-    let restarted = stack::update(&state.docker, &files.config, &files)
-        .await
-        .map_err(ApiError::internal)?;
-    Ok(Json(json!({
+    let restarted = match stack::update(&state.docker, &files.config, &files).await {
+        Ok(restarted) => restarted,
+        Err(error) => return ApiError::from_stack(error),
+    };
+    Json(json!({
         "ok": true,
         "restarted": restarted,
         "status": status_view(&state).await,
-    })))
+    }))
+    .into_response()
 }
 
 async fn replace_master(state: AppState, pull_new_image: bool) -> Result<Response, ApiError> {

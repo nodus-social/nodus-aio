@@ -7,6 +7,7 @@
 mod api;
 mod config;
 mod docker;
+mod preflight;
 mod self_manage;
 mod stack;
 

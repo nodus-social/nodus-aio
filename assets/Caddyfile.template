@@ -29,29 +29,29 @@
 
 	# The session is the shell's own state.
 	handle /api/session* {
-		reverse_proxy unix//var/run/app/shell.sock
+		reverse_proxy {{WEB_UPSTREAM}}
 	}
 
 	# The OAuth callback is a page in the app: the code is exchanged client-side.
 	handle /oauth/callback* {
-		reverse_proxy unix//var/run/app/shell.sock
+		reverse_proxy {{WEB_UPSTREAM}}
 	}
 
 	# Reads the shell performs on behalf of a visitor who is not signed in.
 	handle /public-api/* {
-		reverse_proxy unix//var/run/app/shell.sock
+		reverse_proxy {{WEB_UPSTREAM}}
 	}
 
 	# The web shell's `/admin/aio` panel proxies to the master container over the private
 	# Unix socket; keep it ahead of the `@api` catch-all below.
 	handle /api/admin/aio/* {
-		reverse_proxy unix//var/run/app/shell.sock
+		reverse_proxy {{WEB_UPSTREAM}}
 	}
 
 	# The multiplexed Client Sync WebSocket lives on the API process; keep it ahead of
 	# `@feed` so `/api/v1/sync/*` does not swallow it.
 	handle /api/v1/sync/ws {
-		reverse_proxy unix//var/run/app/api.sock {
+		reverse_proxy {{API_UPSTREAM}} {
 			flush_interval -1
 		}
 	}
@@ -69,40 +69,40 @@
 	# capabilities and hides the rest of the UI.
 	@feed path /api/v1/feed/* /api/v1/browse /api/v1/events /api/v1/feedback/* /api/v1/me /api/v1/sync/*
 	handle @feed {
-		reverse_proxy unix//var/run/app/feed.sock
+		reverse_proxy {{FEED_UPSTREAM}}
 	}
 
 	# Unfurling a post for a crawler is the same engine, not a page.
 	handle /s/* {
-		reverse_proxy unix//var/run/app/feed.sock
+		reverse_proxy {{FEED_UPSTREAM}}
 	}
 
 	handle /healthz {
-		reverse_proxy unix//var/run/app/api.sock
+		reverse_proxy {{API_UPSTREAM}}
 	}
 
 	handle /readyz {
-		reverse_proxy unix//var/run/app/api.sock
+		reverse_proxy {{API_UPSTREAM}}
 	}
 
 	# The instance's own icon and thumbnail, which the server renders rather than the bundle;
 	# the asset rule below would look for them inside /srv/nodus.
 	@images path /icon.svg /icon.png /favicon.ico /media/thumbnail.png
 	handle @images {
-		reverse_proxy unix//var/run/app/api.sock
+		reverse_proxy {{API_UPSTREAM}}
 	}
 
 	# A drive share is minted by the API; only the bytes belong to the media service, so the
 	# API must own its path before the `/media/*` catch-all. See nodus-backend docs/09.
 	handle /media/share/* {
-		reverse_proxy unix//var/run/app/api.sock
+		reverse_proxy {{API_UPSTREAM}}
 	}
 
 	# `flush_interval -1` is what makes an event stream arrive while it happens: the log
 	# drawer stays silent through the admin API until this is off.
 	# Uploaded bytes are their own process: a large file read must not queue JSON behind it.
 	handle /media/* {
-		reverse_proxy unix//var/run/app/media.sock
+		reverse_proxy {{MEDIA_UPSTREAM}}
 	}
 
 	# NodeInfo 2.0 lives at the domain root, not under `/.well-known`: the discovery
@@ -111,14 +111,14 @@
 	# document. It must be matched before the `@api` handle below, though that handle's
 	# `/.well-known/*` already sends discovery to the API.
 	handle /nodeinfo/* {
-		reverse_proxy unix//var/run/app/api.sock
+		reverse_proxy {{API_UPSTREAM}}
 	}
 
 	# The instance actor is the key a peer fetches to verify a signature: `/actor` has to
 	# reach the API's JSON rather than the SSR catch-all.
 	@api path /oauth/* /auth/* /users/* /actor /inbox* /statuses/* /.well-known/* /api/*
 	handle @api {
-		reverse_proxy unix//var/run/app/api.sock {
+		reverse_proxy {{API_UPSTREAM}} {
 			flush_interval -1
 		}
 	}
@@ -128,7 +128,7 @@
 	# never register. `no-cache` on purpose: a cached worker keeps an old push handler
 	# alive after an upgrade.
 	handle /sw.js {
-		reverse_proxy unix//var/run/app/shell.sock
+		reverse_proxy {{WEB_UPSTREAM}}
 		header Cache-Control "no-cache"
 	}
 
@@ -157,7 +157,7 @@
 
 	# Page routes are server-rendered; the app decides what to draw.
 	handle {
-		reverse_proxy unix//var/run/app/shell.sock {
+		reverse_proxy {{WEB_UPSTREAM}} {
 			flush_interval -1
 		}
 		header Cache-Control "no-store"

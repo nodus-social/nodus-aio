@@ -12,10 +12,42 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::config::{
-    caddy_internal_ports, render_caddyfile, urlencode, Config, StateFiles, CADDY_CONFIG_DIR,
-    SOCKET_DIR,
+    caddy_internal_ports, normalize_http_url, render_caddyfile, Config, StateFiles,
+    CADDY_CONFIG_DIR, SOCKET_DIR,
 };
 use crate::docker::{ContainerInfo, Docker, DockerError};
+use crate::preflight::{self, PreflightReport};
+
+#[derive(Debug)]
+pub enum StackError {
+    Preflight(PreflightReport),
+    Other(String),
+}
+
+impl std::fmt::Display for StackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StackError::Preflight(report) => {
+                if report.blocking_errors.is_empty() {
+                    f.write_str("deployment preflight checks failed")
+                } else {
+                    write!(
+                        f,
+                        "deployment preflight failed: {}",
+                        report.blocking_errors.join("; ")
+                    )
+                }
+            }
+            StackError::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for StackError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
 
 pub const NETWORK: &str = "nodus-aio-net";
 
@@ -45,22 +77,33 @@ fn role_order(role: &str) -> usize {
     ROLES.iter().position(|r| *r == role).unwrap_or(ROLES.len())
 }
 
-fn telemetry() -> String {
-    format!(
-        "media=unix:{SOCKET_DIR}/media-telemetry.sock,feed=unix:{SOCKET_DIR}/feed-telemetry.sock,scan=unix:{SOCKET_DIR}/scan.sock,prune=unix:{SOCKET_DIR}/prune.sock,calc=unix:{SOCKET_DIR}/calc.sock"
-    )
+fn telemetry(config: &Config) -> String {
+    let mut entries = Vec::new();
+    for (role, socket_name) in [
+        ("media", "media-telemetry.sock"),
+        ("feed", "feed-telemetry.sock"),
+        ("scan", "scan.sock"),
+        ("prune", "prune.sock"),
+        ("calc", "calc.sock"),
+    ] {
+        if config.services.is_managed(role) {
+            entries.push(format!("{role}=unix:{SOCKET_DIR}/{socket_name}"));
+        } else {
+            let ext = config.services.external_url(role);
+            if !ext.is_empty() {
+                entries.push(format!("{role}={ext}"));
+            }
+        }
+    }
+    entries.join(",")
 }
 
-fn database_url(_config: &Config, secrets: &StateFiles) -> String {
-    format!(
-        "postgres://nodus:{}@{}:5432/nodus",
-        urlencode(&secrets.db_password),
-        container_name("postgres")
-    )
+fn database_url(config: &Config, secrets: &StateFiles) -> String {
+    config.database_url(secrets)
 }
 
 fn common_env(config: &Config, secrets: &StateFiles) -> Vec<String> {
-    let env = vec![
+    let mut env = vec![
         format!("NODUS_DOMAIN={}", config.domain),
         format!("NODUS_BASE_URL={}", config.base_url),
         format!("NODUS_TITLE={}", config.title),
@@ -75,11 +118,14 @@ fn common_env(config: &Config, secrets: &StateFiles) -> Vec<String> {
             }
         ),
         format!("NODUS_DATABASE_URL={}", database_url(config, secrets)),
-        format!("NODUS_TELEMETRY={}", telemetry()),
-        "NODUS_MEDIA_DIR=/var/lib/nodus/media".to_owned(),
-        "NODUS_MEDIA_VARIANTS_DIR=/var/lib/nodus/media/variants".to_owned(),
-        "RUST_LOG=info".to_owned(),
     ];
+    let tele = telemetry(config);
+    if !tele.is_empty() {
+        env.push(format!("NODUS_TELEMETRY={tele}"));
+    }
+    env.push("NODUS_MEDIA_DIR=/var/lib/nodus/media".to_owned());
+    env.push("NODUS_MEDIA_VARIANTS_DIR=/var/lib/nodus/media/variants".to_owned());
+    env.push("RUST_LOG=info".to_owned());
     env
 }
 
@@ -264,27 +310,36 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
         "web" => (
             web,
             vec!["nodus-web-server".to_owned()],
-            vec![
-                format!("NODUS_DOMAIN={}", config.domain),
-                format!("NODUS_BASE_URL={}", config.base_url),
-                format!("NODUS_TITLE={}", config.title),
-                format!("NODUS_DESCRIPTION={}", config.description),
-                format!("NODUS_CONTACT_EMAIL={}", config.contact_email),
-                format!(
-                    "NODUS_AUTH_SECURE_COOKIES={}",
-                    if config.auth_secure_cookies {
-                        "true"
-                    } else {
-                        "false"
+            {
+                let mut e = vec![
+                    format!("NODUS_DOMAIN={}", config.domain),
+                    format!("NODUS_BASE_URL={}", config.base_url),
+                    format!("NODUS_TITLE={}", config.title),
+                    format!("NODUS_DESCRIPTION={}", config.description),
+                    format!("NODUS_CONTACT_EMAIL={}", config.contact_email),
+                    format!(
+                        "NODUS_AUTH_SECURE_COOKIES={}",
+                        if config.auth_secure_cookies {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    ),
+                    format!("NODUS_INSTANCE_HOST={}", config.domain),
+                    format!("NODUS_LISTEN=unix:{SOCKET_DIR}/shell.sock"),
+                    format!("NODUS_AIO_URL=unix:{SOCKET_DIR}/aio.sock"),
+                    "NODUS_ASSET_DIR=/srv/nodus".to_owned(),
+                    "NODUS_SESSIONS=/var/lib/nodus/sessions.json".to_owned(),
+                    "RUST_LOG=info".to_owned(),
+                ];
+                if !config.services.api.managed {
+                    let ext_api = config.services.external_url("api");
+                    if !ext_api.is_empty() {
+                        e.push(format!("NODUS_HYDRATE_URL={}", normalize_http_url(ext_api)));
                     }
-                ),
-                format!("NODUS_INSTANCE_HOST={}", config.domain),
-                format!("NODUS_LISTEN=unix:{SOCKET_DIR}/shell.sock"),
-                format!("NODUS_AIO_URL=unix:{SOCKET_DIR}/aio.sock"),
-                "NODUS_ASSET_DIR=/srv/nodus".to_owned(),
-                "NODUS_SESSIONS=/var/lib/nodus/sessions.json".to_owned(),
-                "RUST_LOG=info".to_owned(),
-            ],
+                }
+                e
+            },
             vec![
                 format!("{}:/var/lib/nodus", config.data_volume),
                 format!("{}:{SOCKET_DIR}", config.sockets_volume),
@@ -430,36 +485,46 @@ fn clear_stale_sockets() -> Result<(), String> {
 }
 
 /// Ensures the network and (when `config.auto_create_volumes` is enabled) every named
-/// volume the stack uses exist.
+/// volume used by managed roles exist.
 pub async fn ensure_prerequisites(docker: &Docker, config: &Config) -> Result<(), DockerError> {
     docker.ensure_network(NETWORK).await?;
     if config.auto_create_volumes {
-        for volume in [
-            config.data_volume.as_str(),
-            config.postgres_volume.as_str(),
-            config.sockets_volume.as_str(),
-            config.caddy_volume.as_str(),
-            config.caddy_data_volume.as_str(),
-        ] {
+        let mut volumes = vec![config.sockets_volume.as_str()];
+        if config.services.any_backend_managed() || config.services.web.managed {
+            volumes.push(config.data_volume.as_str());
+        }
+        if config.services.postgres.managed {
+            volumes.push(config.postgres_volume.as_str());
+        }
+        if config.services.caddy.managed {
+            volumes.push(config.caddy_volume.as_str());
+            volumes.push(config.caddy_data_volume.as_str());
+        }
+        for volume in volumes {
             docker.ensure_volume(volume).await?;
         }
     }
     Ok(())
 }
 
-/// Pulls (or verifies local presence of) every image the stack needs.
+/// Pulls (or verifies local presence of) every image needed by managed roles.
 pub async fn ensure_images(
     docker: &Docker,
     config: &Config,
     force_pull: bool,
 ) -> Result<(), DockerError> {
-    let mut images = vec![config.postgres_image.clone()];
-    images.extend(
-        BACKEND_ROLES
-            .iter()
-            .map(|role| config.backend_image_ref(role)),
-    );
-    images.push(config.web_image_ref());
+    let mut images = Vec::new();
+    if config.services.postgres.managed {
+        images.push(config.postgres_image.clone());
+    }
+    for role in BACKEND_ROLES {
+        if config.services.is_managed(role) {
+            images.push(config.backend_image_ref(role));
+        }
+    }
+    if config.services.web.managed || config.services.caddy.managed {
+        images.push(config.web_image_ref());
+    }
     for image in images {
         if force_pull {
             docker.pull_image(&image).await?;
@@ -493,45 +558,64 @@ async fn wait_for_postgres(docker: &Docker) -> Result<(), String> {
     }
 }
 
-/// Starts the full stack from `config`/`secrets`, recreating any existing managed containers.
-pub async fn start(docker: &Docker, config: &Config, secrets: &StateFiles) -> Result<(), String> {
-    config.validate()?;
-    write_caddyfile(config)?;
+/// Starts the managed stack roles from `config`/`secrets` after verifying completeness
+/// and probing every unmanaged external service. Never stops existing containers if
+/// preflight fails.
+pub async fn start(
+    docker: &Docker,
+    config: &Config,
+    secrets: &StateFiles,
+) -> Result<(), StackError> {
+    config.validate().map_err(StackError::Other)?;
+    let report = preflight::run(config).await;
+    if !report.ready {
+        return Err(StackError::Preflight(report));
+    }
+    if config.services.caddy.managed {
+        write_caddyfile(config).map_err(StackError::Other)?;
+    }
     ensure_prerequisites(docker, config)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| StackError::Other(e.to_string()))?;
     ensure_images(docker, config, false)
         .await
-        .map_err(|e| e.to_string())?;
-    remove_all(docker).await.map_err(|e| e.to_string())?;
-    clear_stale_sockets()?;
+        .map_err(|e| StackError::Other(e.to_string()))?;
+    remove_all(docker)
+        .await
+        .map_err(|e| StackError::Other(e.to_string()))?;
+    clear_stale_sockets().map_err(StackError::Other)?;
 
-    // Postgres first: every other role migrates/connects at boot.
-    let postgres_name = container_name("postgres");
-    let postgres_spec = container_spec("postgres", config, secrets);
-    docker
-        .create_container(&postgres_name, &postgres_spec)
-        .await
-        .map_err(|e| format!("create postgres: {e}"))?;
-    docker
-        .start_container(&postgres_name)
-        .await
-        .map_err(|e| format!("start postgres: {e}"))?;
-    wait_for_postgres(docker).await?;
+    // Postgres first when managed: every other role migrates/connects at boot.
+    if config.services.postgres.managed {
+        let postgres_name = container_name("postgres");
+        let postgres_spec = container_spec("postgres", config, secrets);
+        docker
+            .create_container(&postgres_name, &postgres_spec)
+            .await
+            .map_err(|e| StackError::Other(format!("create postgres: {e}")))?;
+        docker
+            .start_container(&postgres_name)
+            .await
+            .map_err(|e| StackError::Other(format!("start postgres: {e}")))?;
+        wait_for_postgres(docker).await.map_err(StackError::Other)?;
+    }
 
     for role in [
         "api", "media", "feed", "scan", "prune", "calc", "web", "caddy",
     ] {
+        if !config.services.is_managed(role) {
+            continue;
+        }
         let name = container_name(role);
         let spec = container_spec(role, config, secrets);
         docker
             .create_container(&name, &spec)
             .await
-            .map_err(|e| format!("create {role}: {e}"))?;
+            .map_err(|e| StackError::Other(format!("create {role}: {e}")))?;
         docker
             .start_container(&name)
             .await
-            .map_err(|e| format!("start {role}: {e}"))?;
+            .map_err(|e| StackError::Other(format!("start {role}: {e}")))?;
     }
     Ok(())
 }
@@ -549,21 +633,29 @@ pub async fn stop(docker: &Docker) -> Result<(), String> {
     Ok(())
 }
 
-/// Pulls fresh images and restarts the stack if it was running or any existing managed
-/// container predates `STACK_REVISION` (so old containers are replaced).
+/// Pulls fresh images for managed roles and restarts the stack if it was running or any
+/// existing managed container predates `STACK_REVISION`. Fails before pulling/stopping
+/// if preflight detects an incomplete deployment or unreachable external service.
 pub async fn update(
     docker: &Docker,
     config: &Config,
     secrets: &StateFiles,
-) -> Result<bool, String> {
-    config.validate()?;
+) -> Result<bool, StackError> {
+    config.validate().map_err(StackError::Other)?;
+    let report = preflight::run(config).await;
+    if !report.ready {
+        return Err(StackError::Preflight(report));
+    }
     ensure_prerequisites(docker, config)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| StackError::Other(e.to_string()))?;
     ensure_images(docker, config, true)
         .await
-        .map_err(|e| e.to_string())?;
-    let containers = docker.list_managed().await.map_err(|e| e.to_string())?;
+        .map_err(|e| StackError::Other(e.to_string()))?;
+    let containers = docker
+        .list_managed()
+        .await
+        .map_err(|e| StackError::Other(e.to_string()))?;
     let running = containers.iter().any(|c| c.state == "running");
     let restart = running || is_stack_outdated(&containers);
     if restart {
@@ -772,5 +864,56 @@ mod tests {
                 "custom-caddy-data:/var/lib/nodus/caddy"
             ])
         );
+    }
+
+    #[test]
+    fn unmanaged_postgres_and_api_wire_external_urls_and_filter_telemetry() {
+        let mut config = Config::default();
+        config.services.postgres.managed = false;
+        config.external_postgres = crate::config::ExternalPostgres {
+            host: "10.0.1.8".into(),
+            port: 5432,
+            database: "nodus_ext".into(),
+            username: "nodus".into(),
+            password: "secret".into(),
+            ssl_mode: "require".into(),
+        };
+        config.services.api.managed = false;
+        config.services.api.external_url = "10.0.1.18:3001".into();
+        config.services.scan.managed = false;
+        config.services.calc.managed = false;
+        config.services.calc.external_url = "10.0.1.18:9099".into();
+
+        let secrets = state();
+        let web = container_spec("web", &config, &secrets);
+        let web_env = web["Env"].as_array().unwrap();
+        assert!(web_env
+            .iter()
+            .any(|v| v == "NODUS_HYDRATE_URL=http://10.0.1.18:3001"));
+
+        let media = container_spec("media", &config, &secrets);
+        let media_env = media["Env"].as_array().unwrap();
+        assert!(media_env
+            .iter()
+            .any(|v| v == "NODUS_DATABASE_URL=postgres://nodus:secret@10.0.1.8:5432/nodus_ext?sslmode=require"));
+        let tele = media_env
+            .iter()
+            .filter_map(|v| v.as_str())
+            .find_map(|s| s.strip_prefix("NODUS_TELEMETRY="))
+            .unwrap();
+        assert!(tele.contains("media=unix:/var/run/app/media-telemetry.sock"));
+        assert!(tele.contains("calc=10.0.1.18:9099"));
+        assert!(!tele.contains("scan="));
+    }
+
+    #[tokio::test]
+    async fn start_rejects_incomplete_deployment_without_touching_docker() {
+        let docker = Docker::connect(Path::new("/nonexistent/docker.sock")).unwrap();
+        let mut config = Config::default();
+        config.services.postgres.managed = false;
+        config.external_postgres.host = "".into();
+        let secrets = state();
+        let err = start(&docker, &config, &secrets).await.unwrap_err();
+        assert!(matches!(err, StackError::Other(_)));
     }
 }
