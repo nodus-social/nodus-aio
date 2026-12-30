@@ -4,7 +4,6 @@
 //!   config.json      instance inventory and bootstrap settings (mode 0600)
 //!   passphrase       the AIO interface passphrase, printed once on first boot
 //!   db-password      generated Postgres password for the `nodus` role
-//!   token-enc-key    generated key sealing sync tokens in `feed`/`calc`
 //!
 //! Every file is read and written as root inside the master container; the master is the
 //! only container that mounts this volume.
@@ -133,10 +132,8 @@ pub struct ServicesConfig {
     pub postgres: ServiceConfig,
     pub api: ServiceConfig,
     pub media: ServiceConfig,
-    pub feed: ServiceConfig,
     pub scan: ServiceConfig,
     pub prune: ServiceConfig,
-    pub calc: ServiceConfig,
     pub web: ServiceConfig,
     pub caddy: ServiceConfig,
 }
@@ -147,10 +144,8 @@ impl ServicesConfig {
             "postgres" => Some(&self.postgres),
             "api" => Some(&self.api),
             "media" => Some(&self.media),
-            "feed" => Some(&self.feed),
             "scan" => Some(&self.scan),
             "prune" => Some(&self.prune),
-            "calc" => Some(&self.calc),
             "web" => Some(&self.web),
             "caddy" => Some(&self.caddy),
             _ => None,
@@ -165,15 +160,13 @@ impl ServicesConfig {
         self.get(role).map(|s| s.external_url.trim()).unwrap_or("")
     }
 
-    pub fn all_roles(&self) -> [(&'static str, &ServiceConfig); 9] {
+    pub fn all_roles(&self) -> [(&'static str, &ServiceConfig); 7] {
         [
             ("postgres", &self.postgres),
             ("api", &self.api),
             ("media", &self.media),
-            ("feed", &self.feed),
             ("scan", &self.scan),
             ("prune", &self.prune),
-            ("calc", &self.calc),
             ("web", &self.web),
             ("caddy", &self.caddy),
         ]
@@ -184,7 +177,7 @@ impl ServicesConfig {
     }
 
     pub fn any_backend_managed(&self) -> bool {
-        ["api", "media", "feed", "scan", "prune", "calc"]
+        ["api", "media", "scan", "prune"]
             .iter()
             .any(|role| self.is_managed(role))
     }
@@ -604,7 +597,7 @@ impl Config {
                 errors.push(e);
             }
         }
-        for role in ["api", "media", "feed", "web"] {
+        for role in ["api", "media", "web"] {
             if !self.services.is_managed(role) {
                 let url = self.services.external_url(role);
                 if url.is_empty() {
@@ -614,7 +607,7 @@ impl Config {
                 }
             }
         }
-        for role in ["scan", "prune", "calc", "caddy"] {
+        for role in ["scan", "prune", "caddy"] {
             if !self.services.is_managed(role) {
                 let url = self.services.external_url(role);
                 if !url.is_empty() {
@@ -893,7 +886,6 @@ pub struct StateFiles {
     pub config: Config,
     pub passphrase: String,
     pub db_password: String,
-    pub token_enc_key: String,
     pub passphrase_created: bool,
 }
 
@@ -970,19 +962,12 @@ impl StateFiles {
         let (db_password, _) = ensure_secret(&dir.join("db-password"), || {
             uuid::Uuid::new_v4().simple().to_string()
         })?;
-        let (token_enc_key, _) = ensure_secret(&dir.join("token-enc-key"), || {
-            let mut bytes = [0u8; 32];
-            bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-            bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-            base64_encode(&bytes)
-        })?;
 
         Ok(Self {
             dir,
             config,
             passphrase,
             db_password,
-            token_enc_key,
             passphrase_created,
         })
     }
@@ -1004,31 +989,6 @@ pub fn urlencode(value: &str) -> String {
                 out.push(byte as char);
             }
             other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
-/// Minimal standard base64 encoder (RFC 4648) for generated secrets and keys.
-pub fn base64_encode(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
         }
     }
     out
@@ -1072,8 +1032,7 @@ pub fn render_caddyfile(template: &str, config: &Config) -> Result<String, Strin
         .replace("{{SITE}}", &site)
         .replace("{{WEB_UPSTREAM}}", &upstream("web", "shell.sock"))
         .replace("{{API_UPSTREAM}}", &upstream("api", "api.sock"))
-        .replace("{{MEDIA_UPSTREAM}}", &upstream("media", "media.sock"))
-        .replace("{{FEED_UPSTREAM}}", &upstream("feed", "feed.sock"));
+        .replace("{{MEDIA_UPSTREAM}}", &upstream("media", "media.sock"));
     Ok(rendered)
 }
 
@@ -1093,15 +1052,6 @@ mod tests {
     fn urlencode_escapes_userinfo() {
         assert_eq!(urlencode("aB9-._~"), "aB9-._~");
         assert_eq!(urlencode("a/b@c:d"), "a%2Fb%40c%3Ad");
-    }
-
-    #[test]
-    fn base64_matches_known_vectors() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
     }
 
     #[test]
@@ -1256,7 +1206,6 @@ mod tests {
             config: config.clone(),
             passphrase: "pass".into(),
             db_password: "ignored".into(),
-            token_enc_key: "key".into(),
             passphrase_created: false,
         };
         assert!(config.validate().is_ok());
@@ -1332,14 +1281,13 @@ mod tests {
         config.services.api.external_url = "10.0.1.18:3001 } evil {".into();
         assert!(config.validate_deployment_completeness().is_err());
 
-        // Reject all 9 roles unmanaged.
+        // Reject all 7 roles unmanaged.
         let mut all_ext = Config::default();
         all_ext.services.postgres.managed = false;
         all_ext.external_postgres.host = "10.0.1.8".into();
         for (role, url) in [
             ("api", "10.0.1.18:3001"),
             ("media", "10.0.1.18:3003"),
-            ("feed", "10.0.1.18:3002"),
             ("web", "10.0.1.18:3000"),
         ] {
             match role {
@@ -1351,10 +1299,6 @@ mod tests {
                     all_ext.services.media.managed = false;
                     all_ext.services.media.external_url = url.into();
                 }
-                "feed" => {
-                    all_ext.services.feed.managed = false;
-                    all_ext.services.feed.external_url = url.into();
-                }
                 "web" => {
                     all_ext.services.web.managed = false;
                     all_ext.services.web.external_url = url.into();
@@ -1364,7 +1308,6 @@ mod tests {
         }
         all_ext.services.scan.managed = false;
         all_ext.services.prune.managed = false;
-        all_ext.services.calc.managed = false;
         all_ext.services.caddy.managed = false;
         let errs = all_ext.validate_deployment_completeness().unwrap_err();
         assert!(errs
@@ -1374,13 +1317,12 @@ mod tests {
 
     #[test]
     fn caddyfile_renders_managed_sockets_and_unmanaged_upstreams() {
-        let template =
-            "w={{WEB_UPSTREAM}} a={{API_UPSTREAM}} m={{MEDIA_UPSTREAM}} f={{FEED_UPSTREAM}}";
+        let template = "w={{WEB_UPSTREAM}} a={{API_UPSTREAM}} m={{MEDIA_UPSTREAM}}";
         let mut config = Config::default();
         let rendered = render_caddyfile(template, &config).unwrap();
         assert_eq!(
             rendered,
-            "w=unix//var/run/app/shell.sock a=unix//var/run/app/api.sock m=unix//var/run/app/media.sock f=unix//var/run/app/feed.sock"
+            "w=unix//var/run/app/shell.sock a=unix//var/run/app/api.sock m=unix//var/run/app/media.sock"
         );
 
         config.services.api.managed = false;
@@ -1390,8 +1332,28 @@ mod tests {
         let rendered = render_caddyfile(template, &config).unwrap();
         assert_eq!(
             rendered,
-            "w=unix//var/run/app/shell.sock a=10.0.1.18:3001 m=https://media.example.test f=unix//var/run/app/feed.sock"
+            "w=unix//var/run/app/shell.sock a=10.0.1.18:3001 m=https://media.example.test"
         );
+    }
+
+    #[test]
+    fn legacy_config_json_ignores_retired_feed_and_calc_services() {
+        let raw = r#"{
+            "domain": "nodus.example",
+            "base_url": "https://nodus.example",
+            "services": {
+                "api": { "managed": false, "external_url": "10.0.1.18:3001" },
+                "feed": { "managed": false, "external_url": "10.0.1.18:3002" },
+                "calc": { "managed": false, "external_url": "10.0.1.18:9093" }
+            }
+        }"#;
+        let config: Config = serde_json::from_str(raw).unwrap();
+        assert!(!config.services.api.managed);
+        assert_eq!(config.services.api.external_url, "10.0.1.18:3001");
+        assert!(config.services.media.managed);
+        assert!(config.services.get("feed").is_none());
+        assert!(config.services.get("calc").is_none());
+        assert_eq!(config.services.all_roles().len(), 7);
     }
 
     #[test]

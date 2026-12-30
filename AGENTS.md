@@ -1,6 +1,6 @@
 # AGENTS.md — nodus-aio
 
-All-in-one master container orchestrator (Rust **edition 2024**). Owns the Docker socket, serves the setup wizard/API, and manages sibling containers (`postgres`, `api`, `media`, `feed`, `scan`, `prune`, `calc`, `web`, `caddy`).
+All-in-one master container orchestrator (Rust **edition 2024**). Owns the Docker socket, serves the setup wizard/API, and manages sibling containers (`postgres`, `api`, `media`, `scan`, `prune`, `web`, `caddy`).
 
 ## Key Rules & Invariants
 

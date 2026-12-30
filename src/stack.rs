@@ -1,7 +1,7 @@
 //! Orchestration of the sibling Nodus containers.
 //!
 //! The master creates one container per role on the private `nodus-aio-net` bridge:
-//! Postgres, the six backend binaries, the web shell and Caddy. Only Caddy publishes host
+//! Postgres, the four backend binaries, the web shell and Caddy. Only Caddy publishes host
 //! ports; the services and the shell meet Caddy on Unix sockets in the shared
 //! `nodus-aio-sockets` volume at `/var/run/app` (and reach each other's telemetry sockets
 //! through the same directory).
@@ -51,16 +51,14 @@ impl From<String> for StackError {
 
 pub const NETWORK: &str = "nodus-aio-net";
 
-pub const ROLES: [&str; 9] = [
-    "postgres", "api", "media", "feed", "scan", "prune", "calc", "web", "caddy",
-];
+pub const ROLES: [&str; 7] = ["postgres", "api", "media", "scan", "prune", "web", "caddy"];
 
 /// Revision of the container layout the master creates. Containers labelled with an
 /// older or missing revision predate the current architecture (for example the single
 /// umbrella image) and are replaced on start/update.
-pub const STACK_REVISION: &str = "per-role-v1";
+pub const STACK_REVISION: &str = "per-role-v2";
 
-pub const BACKEND_ROLES: [&str; 6] = ["api", "media", "feed", "scan", "prune", "calc"];
+pub const BACKEND_ROLES: [&str; 4] = ["api", "media", "scan", "prune"];
 
 const CADDYFILE_TEMPLATE: &str = include_str!("../assets/Caddyfile.template");
 
@@ -81,10 +79,8 @@ fn telemetry(config: &Config) -> String {
     let mut entries = Vec::new();
     for (role, socket_name) in [
         ("media", "media-telemetry.sock"),
-        ("feed", "feed-telemetry.sock"),
         ("scan", "scan.sock"),
         ("prune", "prune.sock"),
-        ("calc", "calc.sock"),
     ] {
         if config.services.is_managed(role) {
             entries.push(format!("{role}=unix:{SOCKET_DIR}/{socket_name}"));
@@ -228,27 +224,6 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
             None,
             Vec::new(),
         ),
-        "feed" => (
-            config.backend_image_ref("feed"),
-            vec!["nodus-feed".to_owned()],
-            {
-                let mut e = base_env.clone();
-                e.push("NODUS_NODE_NAME=feed".to_owned());
-                e.push(format!("NODUS_BIND=unix:{SOCKET_DIR}/feed.sock"));
-                e.push(format!(
-                    "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/feed-telemetry.sock"
-                ));
-                e.push(format!("TOKEN_ENC_KEY={}", secrets.token_enc_key));
-                e
-            },
-            vec![
-                format!("{}:/var/lib/nodus", config.data_volume),
-                format!("{}:{SOCKET_DIR}", config.sockets_volume),
-            ],
-            None,
-            None,
-            Vec::new(),
-        ),
         "scan" => (
             config.backend_image_ref("scan"),
             vec!["nodus-scan".to_owned()],
@@ -277,26 +252,6 @@ pub fn container_spec(role: &str, config: &Config, secrets: &StateFiles) -> Valu
                 e.push(format!(
                     "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/prune.sock"
                 ));
-                e
-            },
-            vec![
-                format!("{}:/var/lib/nodus", config.data_volume),
-                format!("{}:{SOCKET_DIR}", config.sockets_volume),
-            ],
-            None,
-            None,
-            Vec::new(),
-        ),
-        "calc" => (
-            config.backend_image_ref("calc"),
-            vec!["nodus-calc".to_owned()],
-            {
-                let mut e = base_env.clone();
-                e.push("NODUS_NODE_NAME=calc".to_owned());
-                e.push(format!(
-                    "NODUS_TELEMETRY_SOCKET=unix:{SOCKET_DIR}/calc.sock"
-                ));
-                e.push(format!("TOKEN_ENC_KEY={}", secrets.token_enc_key));
                 e
             },
             vec![
@@ -600,9 +555,7 @@ pub async fn start(
         wait_for_postgres(docker).await.map_err(StackError::Other)?;
     }
 
-    for role in [
-        "api", "media", "feed", "scan", "prune", "calc", "web", "caddy",
-    ] {
+    for role in ["api", "media", "scan", "prune", "web", "caddy"] {
         if !config.services.is_managed(role) {
             continue;
         }
@@ -680,7 +633,6 @@ mod tests {
             config: Config::default(),
             passphrase: "pass".into(),
             db_password: "p/w@d".into(),
-            token_enc_key: "key".into(),
             passphrase_created: false,
         }
     }
@@ -881,8 +833,8 @@ mod tests {
         config.services.api.managed = false;
         config.services.api.external_url = "10.0.1.18:3001".into();
         config.services.scan.managed = false;
-        config.services.calc.managed = false;
-        config.services.calc.external_url = "10.0.1.18:9099".into();
+        config.services.prune.managed = false;
+        config.services.prune.external_url = "10.0.1.18:9099".into();
 
         let secrets = state();
         let web = container_spec("web", &config, &secrets);
@@ -902,8 +854,10 @@ mod tests {
             .find_map(|s| s.strip_prefix("NODUS_TELEMETRY="))
             .unwrap();
         assert!(tele.contains("media=unix:/var/run/app/media-telemetry.sock"));
-        assert!(tele.contains("calc=10.0.1.18:9099"));
+        assert!(tele.contains("prune=10.0.1.18:9099"));
         assert!(!tele.contains("scan="));
+        assert!(!tele.contains("feed="));
+        assert!(!tele.contains("calc="));
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 //!
 //! Before AIO starts or updates a stack with unmanaged services, `run` checks every
 //! static completeness requirement and probes each configured external endpoint to verify
-//! reachability, health, and service identity (for example rejecting a `nodus-feed` URL
+//! reachability, health, and service identity (for example rejecting a `nodus-media` URL
 //! entered in the `nodus-api` slot or a non-PostgreSQL port entered as Postgres).
 
 use std::time::{Duration, Instant};
@@ -171,7 +171,7 @@ pub async fn run(config: &Config) -> PreflightReport {
 async fn probe_role(role: &str, config: &Config, client: Option<&reqwest::Client>) -> ServiceCheck {
     match role {
         "postgres" => probe_postgres(&config.external_postgres).await,
-        "api" | "media" | "feed" | "web" => {
+        "api" | "media" | "web" => {
             let raw = config.services.external_url(role);
             if raw.is_empty() {
                 return ServiceCheck::error(
@@ -200,7 +200,6 @@ async fn probe_role(role: &str, config: &Config, client: Option<&reqwest::Client
                 match role {
                     "api" => probe_api(client, &base).await,
                     "media" => probe_media(client, &base).await,
-                    "feed" => probe_feed(client, &base).await,
                     "web" => probe_web(client, &base).await,
                     _ => unreachable!(),
                 }
@@ -223,7 +222,7 @@ async fn probe_role(role: &str, config: &Config, client: Option<&reqwest::Client
                 ),
             }
         }
-        "scan" | "prune" | "calc" => {
+        "scan" | "prune" => {
             let raw = config.services.external_url(role);
             if raw.is_empty() {
                 return ServiceCheck::warning(
@@ -641,18 +640,6 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<(u16, Option<Va
     Ok((code, json))
 }
 
-fn is_feed_meta(meta: &Value) -> bool {
-    let is_api_v1 = meta.get("api").and_then(Value::as_str) == Some("1");
-    let has_contract = meta.get("contract").and_then(Value::as_str).is_some();
-    let features = meta.get("features").and_then(Value::as_array);
-    let has_feed_features = features.is_some_and(|arr| {
-        let has_accounts = arr.iter().any(|v| v.as_str() == Some("feed_accounts"));
-        let has_sync = arr.iter().any(|v| v.as_str() == Some("sync_token"));
-        has_accounts && has_sync
-    });
-    is_api_v1 && has_contract && has_feed_features
-}
-
 fn is_media_openapi(doc: &Value) -> bool {
     let has_openapi = doc.get("openapi").and_then(Value::as_str).is_some();
     let has_paths = doc
@@ -680,9 +667,6 @@ async fn detect_other_service(client: &reqwest::Client, base: &str) -> Option<&'
                 if inst.is_object() {
                     return Some("nodus-api");
                 }
-            }
-            if is_feed_meta(&meta) {
-                return Some("nodus-feed");
             }
         }
     }
@@ -774,12 +758,6 @@ async fn probe_api(
         .await
         .map_err(|e| (None, e))?;
     if inst_code != 200 || !inst_json.as_ref().is_some_and(Value::is_object) {
-        if is_feed_meta(&meta) {
-            return Err((
-                Some("nodus-feed".to_owned()),
-                "detected nodus-feed instead of nodus-api".to_owned(),
-            ));
-        }
         return Err(mismatch_error(
             client,
             base,
@@ -834,75 +812,6 @@ async fn probe_media(
         format!("endpoint did not identify as nodus-media (/media/openapi.json HTTP {code})"),
     )
     .await)
-}
-
-async fn probe_feed(
-    client: &reqwest::Client,
-    base: &str,
-) -> Result<(&'static str, String), (Option<String>, String)> {
-    let (ready_code, ready_json) = get_json(client, &format!("{base}/readyz"))
-        .await
-        .map_err(|e| (None, format!("cannot reach nodus-feed: {e}")))?;
-    let Some(ready) = ready_json else {
-        return Err(mismatch_error(
-            client,
-            base,
-            "nodus-feed",
-            format!("expected JSON from nodus-feed /readyz (got HTTP {ready_code})"),
-        )
-        .await);
-    };
-    let status = ready.get("status").and_then(Value::as_str);
-    let database = ready.get("database").and_then(Value::as_bool);
-    if ready_code != 200 || status != Some("ok") || database != Some(true) {
-        return Err((
-            Some("nodus-feed".to_owned()),
-            format!(
-                "nodus-feed is not ready (HTTP {ready_code}, status={}, database={})",
-                status.unwrap_or("unknown"),
-                database
-                    .map(|b| b.to_string())
-                    .unwrap_or_else(|| "unknown".to_owned())
-            ),
-        ));
-    }
-
-    let (meta_code, meta_json) = get_json(client, &format!("{base}/api/v1/meta"))
-        .await
-        .map_err(|e| (None, e))?;
-    let Some(meta) = meta_json.filter(|_| meta_code == 200) else {
-        return Err(mismatch_error(
-            client,
-            base,
-            "nodus-feed",
-            format!("expected JSON from /api/v1/meta (got HTTP {meta_code})"),
-        )
-        .await);
-    };
-    if !is_feed_meta(&meta) {
-        return Err(mismatch_error(
-            client,
-            base,
-            "nodus-feed",
-            "/api/v1/meta did not advertise nodus-feed features".to_owned(),
-        )
-        .await);
-    }
-
-    if let Ok((200, Some(inst))) = get_json(client, &format!("{base}/api/v1/instance")).await {
-        if inst.is_object() {
-            return Err((
-                Some("nodus-api".to_owned()),
-                "detected nodus-api instead of nodus-feed".to_owned(),
-            ));
-        }
-    }
-
-    let contract = meta
-        .get("contract")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    Ok(("nodus-feed", format!("ready (contract {contract})")))
 }
 
 async fn probe_web(
@@ -981,31 +890,13 @@ mod tests {
                     Json(json!({
                         "api": "1",
                         "contract": "1.0",
-                        "features": ["feed_accounts", "sync_token", "extensions"]
+                        "features": ["extensions"]
                     }))
                 }),
             )
             .route(
                 "/api/v1/instance",
                 get(|| async { Json(json!({ "uri": "nodus.test" })) }),
-            )
-    }
-
-    fn fake_feed_router() -> Router {
-        Router::new()
-            .route(
-                "/readyz",
-                get(|| async { Json(json!({ "status": "ok", "database": true })) }),
-            )
-            .route(
-                "/api/v1/meta",
-                get(|| async {
-                    Json(json!({
-                        "api": "1",
-                        "contract": "1.0",
-                        "features": ["feed_accounts", "events", "sync_token"]
-                    }))
-                }),
             )
     }
 
@@ -1039,15 +930,12 @@ mod tests {
     #[tokio::test]
     async fn verifies_each_http_service_type_and_rejects_cross_type_mismatch() {
         let api_url = spawn_http(fake_api_router()).await;
-        let feed_url = spawn_http(fake_feed_router()).await;
         let media_url = spawn_http(fake_media_router()).await;
         let web_url = spawn_http(fake_web_router()).await;
 
         let mut ok_cfg = Config::default();
         ok_cfg.services.api.managed = false;
         ok_cfg.services.api.external_url = api_url.clone();
-        ok_cfg.services.feed.managed = false;
-        ok_cfg.services.feed.external_url = feed_url.clone();
         ok_cfg.services.media.managed = false;
         ok_cfg.services.media.external_url = media_url.clone();
         ok_cfg.services.web.managed = false;
@@ -1057,7 +945,6 @@ mod tests {
         assert!(report.ready, "expected ready, got: {report:?}");
         for (role, expected_type) in [
             ("api", "nodus-api"),
-            ("feed", "nodus-feed"),
             ("media", "nodus-media"),
             ("web", "nodus-web"),
         ] {
@@ -1066,14 +953,12 @@ mod tests {
             assert_eq!(check.detected_type.as_deref(), Some(expected_type));
         }
 
-        // Cross-type: point api at feed, media at api, feed at api, web at media.
+        // Cross-type: point api at web, media at api, web at media.
         let mut wrong = Config::default();
         wrong.services.api.managed = false;
-        wrong.services.api.external_url = feed_url;
+        wrong.services.api.external_url = web_url;
         wrong.services.media.managed = false;
-        wrong.services.media.external_url = api_url.clone();
-        wrong.services.feed.managed = false;
-        wrong.services.feed.external_url = api_url;
+        wrong.services.media.external_url = api_url;
         wrong.services.web.managed = false;
         wrong.services.web.external_url = media_url;
 
@@ -1081,15 +966,15 @@ mod tests {
         assert!(!bad.ready);
         let api_check = bad.checks.iter().find(|c| c.role == "api").unwrap();
         assert_eq!(api_check.status, "error");
-        assert!(api_check.detail.contains("nodus-feed"));
+        assert!(api_check.detail.contains("nodus-web"));
 
         let media_check = bad.checks.iter().find(|c| c.role == "media").unwrap();
         assert_eq!(media_check.status, "error");
         assert!(media_check.detail.contains("nodus-api"));
 
-        let feed_check = bad.checks.iter().find(|c| c.role == "feed").unwrap();
-        assert_eq!(feed_check.status, "error");
-        assert!(feed_check.detail.contains("nodus-api"));
+        let web_check = bad.checks.iter().find(|c| c.role == "web").unwrap();
+        assert_eq!(web_check.status, "error");
+        assert!(web_check.detail.contains("nodus-media"));
     }
 
     async fn spawn_mock_pg(ssl_reply: u8, backend_resp: Vec<u8>) -> u16 {

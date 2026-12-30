@@ -49,32 +49,11 @@
 	}
 
 	# The multiplexed Client Sync WebSocket lives on the API process; keep it ahead of
-	# `@feed` so `/api/v1/sync/*` does not swallow it.
+	# `@api` so it keeps streaming with `flush_interval -1`.
 	handle /api/v1/sync/ws {
 		reverse_proxy {{API_UPSTREAM}} {
 			flush_interval -1
 		}
-	}
-
-	# The recommendation surface is its own process with its own socket: a slow model must
-	# not queue behind a request, and a restart of either must not restart the other.
-	#
-	# The order of these `handle` blocks is load-bearing: they are exclusive and matched top
-	# to bottom, so every path listed in `@feed` is answered by the feed even though the
-	# `/api/*` rule further down also matches it. `/api/v1/meta` must therefore stay out of
-	# this matcher. The feed does serve the path, but with its own three names; the API
-	# answers it with the instance's whole handshake, and a client reads that handshake to
-	# decide which console it can draw. Omitting the path lets the later `/api/*` rule route
-	# it to the API — listing it, as this file once did, reduces every client to three
-	# capabilities and hides the rest of the UI.
-	@feed path /api/v1/feed/* /api/v1/browse /api/v1/events /api/v1/feedback/* /api/v1/me /api/v1/sync/*
-	handle @feed {
-		reverse_proxy {{FEED_UPSTREAM}}
-	}
-
-	# Unfurling a post for a crawler is the same engine, not a page.
-	handle /s/* {
-		reverse_proxy {{FEED_UPSTREAM}}
 	}
 
 	handle /healthz {

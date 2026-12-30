@@ -39,27 +39,24 @@ The passphrase is stored in the `nodus-aio-state` volume at
 ## Containers the master runs
 
 One container per role, all labelled `nodus.aio.managed=true`, `nodus.aio.role=<role>`
-and `nodus.aio.revision=per-role-v1` (the current stack revision):
+and `nodus.aio.revision=per-role-v2` (the current stack revision):
 
 | Role | Image | Notes |
 | --- | --- | --- |
 | `postgres` | `postgres:15-bookworm` | private bridge network, named data volume, healthchecked |
 | `api` | `ghcr.io/nodus-social/nodus-backend-api:<tag>` | runs `nodus-api`; receives bootstrap admin env |
 | `media` | `ghcr.io/nodus-social/nodus-backend-media:<tag>` | runs `nodus-media` |
-| `feed` | `ghcr.io/nodus-social/nodus-backend-feed:<tag>` | runs `nodus-feed` |
 | `scan` | `ghcr.io/nodus-social/nodus-backend-scan:<tag>` | runs `nodus-scan` |
 | `prune` | `ghcr.io/nodus-social/nodus-backend-prune:<tag>` | runs `nodus-prune` |
-| `calc` | `ghcr.io/nodus-social/nodus-backend-calc:<tag>` | runs `nodus-calc` |
 | `web` | `ghcr.io/nodus-social/nodus-web:<tag>` | runs `nodus-web-server` (SSR shell + bundle) |
 | `caddy` | same web image | runs Caddy as root in the container; only published ingress |
 
 Only Caddy publishes host ports. The services, the shell and Caddy share a named volume at
 `/var/run/app`:
 
-- `api.sock`, `media.sock`, `feed.sock`, `shell.sock` are the ingress backends;
-- `api-telemetry.sock` is exposed by the API, and `media-telemetry.sock`,
-  `feed-telemetry.sock`, `scan.sock`, `prune.sock`, `calc.sock` are the telemetry/trigger
-  sockets the API reads.
+- `api.sock`, `media.sock`, `shell.sock` are the ingress backends;
+- `api-telemetry.sock` is exposed by the API, and `media-telemetry.sock`, `scan.sock`,
+  `prune.sock` are the telemetry/trigger sockets the API reads.
 
 The roles that touch `/var/run/app` run as uid 10001 (`nodus`); Caddy explicitly runs as
 root to bind 80/443, and Postgres runs as the postgres image's own user. The master prepares
@@ -70,7 +67,7 @@ stack, never on a master restart.
 
 | Volume | Mounted at | Purpose |
 | --- | --- | --- |
-| `nodus-aio-state` | master `/var/lib/nodus-aio` | config, passphrase, generated DB password and token key |
+| `nodus-aio-state` | master `/var/lib/nodus-aio` | config, passphrase and generated DB password |
 | `nodus-aio-sockets` | master + services + caddy `/var/run/app` | shared Unix sockets |
 | `nodus-aio-caddy` | master + caddy `/etc/caddy` | generated Caddyfile, mounted read-only in Caddy |
 | `nodus-aio-data` | services + web `/var/lib/nodus` | media, sessions, app state |
@@ -94,8 +91,8 @@ The wizard edits:
   - `auto` — Caddy obtains certificates for the domain automatically; the host maps
     `http_port` -> 80 and `https_port` -> 443 (defaults 80/443, needs public reachability
     for ACME);
-- **Image tag** — tag pulled from the six role images
-  `ghcr.io/nodus-social/nodus-backend-{api,media,feed,scan,prune,calc}` and
+- **Image tag** — tag pulled from the four role images
+  `ghcr.io/nodus-social/nodus-backend-{api,media,scan,prune}` and
   `ghcr.io/nodus-social/nodus-web` (default `latest`, or a release like `v0.1.0`);
 - **First administrator** — email, username and password, passed only to `nodus-api` on
   first deployment (several roles racing to create the same account trips a unique index).
@@ -132,7 +129,7 @@ missing `nodus.aio.revision` label.
 ## Upgrading and old containers
 
 Each container the master creates is labelled with the stack revision
-(`nodus.aio.revision=per-role-v1`). Containers from the previous single-image
+(`nodus.aio.revision=per-role-v2`). Containers from the previous single-image
 architecture carry `nodus.aio.managed=true` but no revision label; the master treats any
 managed container with a missing or older revision as outdated.
 

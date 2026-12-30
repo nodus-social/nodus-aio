@@ -180,8 +180,8 @@
       <div class="inline">
         <select id="log-role">
           <option>postgres</option><option>api</option><option>media</option>
-          <option>feed</option><option>scan</option><option>prune</option>
-          <option>calc</option><option>web</option><option>caddy</option>
+          <option>scan</option><option>prune</option>
+          <option>web</option><option>caddy</option>
         </select>
         <button id="load-logs" class="secondary">Load logs</button>
       </div>
@@ -196,16 +196,14 @@ const fields = [
   'bootstrap_email','bootstrap_username',
   'master_image','master_image_tag','state_volume','sockets_volume','caddy_volume','data_volume','postgres_volume','caddy_data_volume'
 ];
-const ALL_ROLES = ['postgres','api','media','feed','scan','prune','calc','web','caddy'];
-const REQUIRED_URL_ROLES = new Set(['api','media','feed','web']);
+const ALL_ROLES = ['postgres','api','media','scan','prune','web','caddy'];
+const REQUIRED_URL_ROLES = new Set(['api','media','web']);
 const ROLE_PLACEHOLDERS = {
   api: '10.0.1.18:3001 or http://10.0.1.18:3001',
   media: '10.0.1.18:3003 or http://10.0.1.18:3003',
-  feed: '10.0.1.18:3002 or http://10.0.1.18:3002',
   web: '10.0.1.18:3000 or http://10.0.1.18:3000',
   scan: 'Optional telemetry host:port (e.g. 10.0.1.18:9091)',
   prune: 'Optional telemetry host:port (e.g. 10.0.1.18:9092)',
-  calc: 'Optional telemetry host:port (e.g. 10.0.1.18:9093)',
   caddy: 'Optional ingress URL or host:port (e.g. https://nodus.example)'
 };
 let busy = false;
@@ -367,7 +365,7 @@ function renderStatus(status) {
     syncMasterButtons(lastMaster);
   }
   $('stack-summary').textContent =
-    'Stack: ' + status.stack + ' · images: ' + status.config.backend_image + '-{api,media,feed,scan,prune,calc}:' + status.config.image_tag +
+    'Stack: ' + status.stack + ' · images: ' + status.config.backend_image + '-{api,media,scan,prune}:' + status.config.image_tag +
     ' · web: ' + status.config.web_image + ':' + status.config.image_tag +
     (status.docker_error ? ' · Docker: ' + status.docker_error : '');
   const warning = $('outdated-warning');
